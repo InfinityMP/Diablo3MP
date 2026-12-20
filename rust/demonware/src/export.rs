@@ -222,15 +222,16 @@ pub fn export(store: &Store) -> rusqlite::Result<Value> {
             heroes.entry(f.account).or_default().push(h);
         }
     }
-    let last = |h: &Value| std::cmp::Reverse(h["lastPlayed"].as_i64());
+    // (the same data gives the same JSON, so an unchanged snapshot can be told and not sent)
+    let last = |h: &Value| (std::cmp::Reverse(h["lastPlayed"].as_i64()), h["id"].as_str().map(String::from));
     let mut players = Vec::new();
     for (account, mut heroes) in heroes {
         let Some((uid, name)) = names.get(&account).filter(|(uid, _)| !uid.is_empty()) else { continue };
         heroes.sort_by_key(last);
         heroes.truncate(HEROES);
-        players.push((last(&heroes[0]), json!({"uid": uid, "name": name, "heroes": heroes})));
+        players.push(((last(&heroes[0]).0, uid.clone()), json!({"uid": uid, "name": name, "heroes": heroes})));
     }
-    players.sort_by_key(|p| p.0);
+    players.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut boards = Vec::new();
     // (this season and the last, which are what the game shows)
@@ -313,6 +314,7 @@ mod tests {
         s.put(9, "hero-00112233445566aa", &saved).unwrap(); // (a guest's)
 
         let v = export(&s).unwrap();
+        assert_eq!(v, export(&s).unwrap());
         assert_eq!(v["players"].as_array().unwrap().len(), 1);
         assert_eq!((&v["players"][0]["uid"], &v["players"][0]["name"]), (&json!("a"), &json!("Ana")));
         assert_eq!(v["leftOut"], json!({"players": 0, "boards": 0}));
