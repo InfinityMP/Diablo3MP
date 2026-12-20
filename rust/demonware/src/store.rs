@@ -64,7 +64,8 @@ impl Store {
     fn ready(db: Connection) -> Result<Self> {
         db.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;
-             CREATE TABLE IF NOT EXISTS players(account INTEGER PRIMARY KEY, name TEXT NOT NULL, seen INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS players(
+                 account INTEGER PRIMARY KEY, uid TEXT NOT NULL, name TEXT NOT NULL, seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS scores(
                  season INTEGER NOT NULL, board INTEGER NOT NULL, account INTEGER NOT NULL, rating INTEGER NOT NULL,
                  packed INTEGER NOT NULL, stamp INTEGER NOT NULL, details BLOB NOT NULL, written INTEGER NOT NULL,
@@ -79,10 +80,10 @@ impl Store {
     }
 
     /// A player signed in: their name may have changed.
-    pub fn seen(&self, account: u64, name: &str) -> Result<()> {
+    pub fn seen(&self, account: u64, uid: &str, name: &str) -> Result<()> {
         self.0.lock().unwrap().execute(
-            "INSERT INTO players VALUES(?1, ?2, ?3) ON CONFLICT(account) DO UPDATE SET name = ?2, seen = ?3",
-            params![account as i64, name, now()],
+            "INSERT INTO players VALUES(?1, ?2, ?3, ?4) ON CONFLICT(account) DO UPDATE SET uid = ?2, name = ?3, seen = ?4",
+            params![account as i64, uid, name, now()],
         )?;
         Ok(())
     }
@@ -150,10 +151,11 @@ impl Store {
         found.collect()
     }
 
-    pub fn players(&self) -> Result<Vec<(u64, String)>> {
+    /// Their numbers, account IDs (empty: a guest) and names.
+    pub fn players(&self) -> Result<Vec<(u64, String, String)>> {
         let db = self.0.lock().unwrap();
-        let mut q = db.prepare("SELECT account, name FROM players ORDER BY account")?;
-        let found = q.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+        let mut q = db.prepare("SELECT account, uid, name FROM players ORDER BY account")?;
+        let found = q.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)))?;
         found.collect()
     }
 
@@ -174,7 +176,7 @@ mod tests {
     #[test]
     fn best_scores_and_ranks() {
         let s = Store::in_memory().unwrap();
-        s.seen(1, "Ana").unwrap();
+        s.seen(1, "a", "Ana").unwrap();
         let of = |account, rating| Score { account, rating, ..Score::default() };
         assert!(s.write(37, 2, &of(1, 50)).unwrap());
         assert!(!s.write(37, 2, &of(1, 40)).unwrap());

@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn a_score_comes_back() {
         let s = Store::in_memory().unwrap();
-        s.seen(8, "Ana").unwrap();
+        s.seen(8, "a", "Ana").unwrap();
         let (board, packed) = (100_002, 150 << 56 | 0xFFF000 << 32 | 2);
         let rating = (packed >> 1) as i64;
         let mut two = sent(board, 8, rating, packed);

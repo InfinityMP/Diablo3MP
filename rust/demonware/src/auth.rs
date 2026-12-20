@@ -81,7 +81,7 @@ mod tests {
         assert_eq!((c.identity.as_str(), c.guest), ("nplnid1.a.b", 1));
         assert_eq!(account_id("0123456789abcdef0123456789abcdef"), Some(0x0812_3456_789a_bcd8));
         assert_eq!(account_id("0123"), None);
-        let p = Player { id: 255, name: "Tyrael".into() };
+        let p = Player { uid: String::new(), id: 255, name: "Tyrael".into() };
         let tickets = Tickets::default();
         let reply = admit(&req, p.clone(), &tickets).unwrap();
         assert!(reply.starts_with(r#"{"auth_task":"79","code":"700","iv_seed":"123","client_ticket":""#));

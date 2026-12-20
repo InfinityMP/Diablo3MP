@@ -13,6 +13,8 @@ const MAX_LIVE: usize = 20_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
+    /// The Infinity account's own ID; empty for a guest of it.
+    pub uid: String,
     /// The account id the game has for itself: friends, parties and tickets all use it.
     pub id: u64,
     pub name: String,
@@ -90,7 +92,7 @@ mod tests {
     #[test]
     fn located_at_any_bit() {
         let tickets = Tickets::default();
-        let p = Player { id: 42, name: "A".into() };
+        let p = Player { uid: String::new(), id: 42, name: "A".into() };
         let t = tickets.issue(p.clone()).unwrap();
         for shift in 0..8 {
             let mut b = vec![0u8; 9 + SIZE + 1];

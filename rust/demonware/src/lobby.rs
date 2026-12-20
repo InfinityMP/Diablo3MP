@@ -112,7 +112,7 @@ impl Lobby {
         };
         let name = player.name.clone();
         log!("lobby: {name} connected");
-        if let Err(e) = self.store.seen(player.id, &name) {
+        if let Err(e) = self.store.seen(player.id, &player.uid, &name) {
             log!("store: {e}");
         }
 
@@ -381,7 +381,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_connects() {
         let lobby = Arc::new(Lobby::new(Store::in_memory().unwrap()));
-        let t = lobby.tickets.issue(Player { id: 5, name: "Deckard".into() }).unwrap();
+        let t = lobby.tickets.issue(Player { uid: String::new(), id: 5, name: "Deckard".into() }).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let server = lobby.clone();

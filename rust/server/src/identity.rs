@@ -157,9 +157,10 @@ impl Identity {
 }
 
 fn player(claims: &Claims, guest: u8) -> Result<Player, String> {
-    let id = claims.uid.as_deref().and_then(account_id).ok_or("a token without an account id")?;
+    let uid = claims.uid.as_deref().unwrap_or("");
+    let id = account_id(uid).ok_or("a token without an account id")?;
     let name = if guest == 0 { claims.name.clone() } else { format!("{} {}", claims.name, guest + 1) };
-    Ok(Player { id: id + guest as u64, name })
+    Ok(Player { uid: if guest == 0 { uid.into() } else { String::new() }, id: id + guest as u64, name })
 }
 
 fn friends(answer: &Value) -> Friends {
@@ -189,9 +190,9 @@ mod tests {
         let who = |identity: String, guest| Carried { identity, guest };
         let good = i.sign("ana", UID, "Ana", HERE, now);
         let p = server.player(&who(good.clone(), 0)).unwrap();
-        assert_eq!((p.name.as_str(), Some(p.id)), ("Ana", account_id(UID)));
+        assert_eq!((p.name.as_str(), p.uid.as_str(), Some(p.id)), ("Ana", UID, account_id(UID)));
         let second = server.player(&who(good, 1)).unwrap();
-        assert_eq!((second.name.as_str(), second.id), ("Ana 2", p.id + 1));
+        assert_eq!((second.name.as_str(), second.uid.as_str(), second.id), ("Ana 2", "", p.id + 1));
         for bad in [
             i.sign("ana", UID, "Ana", "https://other.example.net", now), // for another server
             i.sign("ana", UID, "Ana", HERE, now - 3600),                 // too old

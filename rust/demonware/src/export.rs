@@ -1,16 +1,23 @@
 //! What the server keeps about its players, as JSON for a website: leaderboards and heroes.
 //!
+//! Players are named by their Infinity account's ID and their gamertag now. Guests' heroes are left out.
 //! Heroes are saved on the players' own computers, so the server checks none of this ("checked": false).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Read;
 
 use serde_json::{json, Value};
 
 use crate::files::SEASON;
-use crate::store::{Score, Store};
+use crate::store::{now, Score, Store};
 
 const TOP: u32 = 100;
+/// Heroes played in the last 90 days, the last 15 of each player.
+const DAYS: i64 = 90;
+const HEROES: usize = 15;
+/// The Identity Provider takes 5 MiB. Boards come first, newest season first; then players, last played first.
+const MAX_BOARDS: usize = 5 << 19;
+const MAX_ALL: usize = 9 << 19;
 
 /// The game's number for a class, its name, and its board.
 const CLASSES: [(u32, &str, u32); 7] = [
@@ -160,17 +167,25 @@ fn board(number: u32) -> Option<(String, Value)> {
     Some((id, json!({"party": party, "class": class, "hardcore": hardcore, "soloSelfFound": solo})))
 }
 
-fn row(s: &Score, names: &HashMap<u64, String>) -> Value {
+/// Account IDs and names.
+type Names = HashMap<u64, (String, String)>;
+
+fn who(uid: &str, name: &str) -> Value {
+    json!({"uid": Some(uid).filter(|u| !u.is_empty()), "name": name})
+}
+
+fn row(s: &Score, names: &Names) -> Value {
     let plain = metadata(&s.details).unwrap_or_default();
     let members: Vec<Message> = Message::read(&plain).iter().flat_map(|m| m.bytes(10)).filter_map(Message::read).collect();
     let own = members.iter().find(|m| m.number(1) == Some(s.account)).or(members.first());
-    let mut party: Vec<&str> = members.iter().filter_map(|m| names.get(&m.number(1)?)).map(String::as_str).collect();
+    let player = names.get(&s.account).map_or_else(|| who("", &s.name), |(uid, name)| who(uid, name));
+    let mut party: Vec<Value> = members.iter().filter_map(|m| names.get(&m.number(1)?)).map(|(uid, name)| who(uid, name)).collect();
     if party.is_empty() {
-        party.push(&s.name);
+        party.push(player.clone());
     }
     json!({
         "rank": s.rank,
-        "player": s.name,
+        "player": player,
         "party": party,
         "class": own.and_then(|m| class(m.number(3)?)),
         "tier": s.packed >> 56,
@@ -180,33 +195,61 @@ fn row(s: &Score, names: &HashMap<u64, String>) -> Value {
     })
 }
 
+/// The first of some values that fit in size bytes of JSON, and how many do not.
+fn fitting(all: Vec<Value>, size: usize) -> (Vec<Value>, usize, usize) {
+    let (count, mut used, mut kept) = (all.len(), 0, Vec::new());
+    for v in all {
+        let n = v.to_string().len() + 1;
+        if used + n > size {
+            break;
+        }
+        used += n;
+        kept.push(v);
+    }
+    let left_out = count - kept.len();
+    (kept, used, left_out)
+}
+
 pub fn export(store: &Store) -> rusqlite::Result<Value> {
-    let names: HashMap<u64, String> = store.players()?.into_iter().collect();
+    let names: Names = store.players()?.into_iter().map(|(id, uid, name)| (id, (uid, name))).collect();
     let files = store.files()?;
     let paragons: HashMap<u64, u64> =
         files.iter().filter(|f| f.name == "account").filter_map(|f| Some((f.account, paragon(&f.data)?))).collect();
-    let mut heroes: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-    for f in &files {
-        let (Some(id), Some(name)) = (f.name.strip_prefix("hero-"), names.get(&f.account)) else { continue };
+    let mut heroes: HashMap<u64, Vec<Value>> = HashMap::new();
+    for f in files.iter().filter(|f| f.written > now() - DAYS * 86_400) {
+        let Some(id) = f.name.strip_prefix("hero-") else { continue };
         if let Some(h) = hero(id, &f.data, f.written, paragons.get(&f.account).copied()) {
-            heroes.entry(name).or_default().push(h);
+            heroes.entry(f.account).or_default().push(h);
         }
     }
+    let last = |h: &Value| std::cmp::Reverse(h["lastPlayed"].as_i64());
+    let mut players = Vec::new();
+    for (account, mut heroes) in heroes {
+        let Some((uid, name)) = names.get(&account).filter(|(uid, _)| !uid.is_empty()) else { continue };
+        heroes.sort_by_key(last);
+        heroes.truncate(HEROES);
+        players.push((last(&heroes[0]), json!({"uid": uid, "name": name, "heroes": heroes})));
+    }
+    players.sort_by_key(|p| p.0);
+
     let mut boards = Vec::new();
-    for (season, number) in store.boards()? {
+    // (this season and the last, which are what the game shows)
+    for (season, number) in store.boards()?.into_iter().filter(|(season, _)| season + 1 >= SEASON) {
         let Some((id, mut b)) = board(number) else { continue };
         let rows: Vec<Value> = store.range(season, number, 1, TOP)?.iter().map(|s| row(s, &names)).collect();
         (b["id"], b["season"], b["rows"]) = (id.into(), season.into(), rows.into());
         boards.push(b);
     }
+    let (boards, used, boards_out) = fitting(boards, MAX_BOARDS);
+    let (players, _, players_out) = fitting(players.into_iter().map(|p| p.1).collect(), MAX_ALL - used);
     Ok(json!({
         "format": 1,
         "season": SEASON,
-        "players": heroes.into_iter().map(|(name, heroes)| json!({"name": name, "heroes": heroes})).collect::<Vec<_>>(),
+        "players": players,
         "boards": boards,
+        "leftOut": {"players": players_out, "boards": boards_out},
     }))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,8 +281,8 @@ mod tests {
     fn what_a_website_gets() {
         use Field::*;
         let s = Store::in_memory().unwrap();
-        s.seen(8, "Ana").unwrap();
-        s.seen(16, "Bia").unwrap();
+        s.seen(8, "a", "Ana").unwrap();
+        s.seen(16, "b", "Bia").unwrap();
         let mut digest = Vec::new();
         for (n, v) in [(3, Bytes(b"Kune")), (5, Number(140)), (6, Number(0x280_0003)), (22, Number(37)), (25, Number(90))] {
             field(&mut digest, n, v);
@@ -266,7 +309,13 @@ mod tests {
         s.write(37, 101_510, &Score { account: 8, ..Score::default() }).unwrap();
         s.write(37, 100_004, &Score { account: 16, packed, details: members, ..Score::default() }).unwrap();
 
+        s.seen(9, "", "Ana 2").unwrap();
+        s.put(9, "hero-00112233445566aa", &saved).unwrap(); // (a guest's)
+
         let v = export(&s).unwrap();
+        assert_eq!(v["players"].as_array().unwrap().len(), 1);
+        assert_eq!((&v["players"][0]["uid"], &v["players"][0]["name"]), (&json!("a"), &json!("Ana")));
+        assert_eq!(v["leftOut"], json!({"players": 0, "boards": 0}));
         let heroes = v["players"][0]["heroes"].as_array().unwrap();
         assert_eq!(heroes.len(), 1);
         let is = |v: &Value, key: &str, want: Value| assert_eq!(v[key], want, "{key}");
@@ -279,13 +328,19 @@ mod tests {
         let boards = v["boards"].as_array().unwrap();
         assert_eq!(boards.len(), 2);
         is(&boards[0], "id", json!("rift-demon-hunter"));
-        is(&boards[0]["rows"][0], "party", json!(["Ana", "Bia"]));
+        is(&boards[0]["rows"][0], "party", json!([who("a", "Ana"), who("b", "Bia")]));
         is(&boards[1], "id", json!("rift-party-2-hardcore"));
         is(&boards[1], "season", json!(37));
         let r = &boards[1]["rows"][0];
-        for (k, want) in [("party", json!(["Ana", "Bia"])), ("class", json!("demon-hunter")), ("tier", json!(101)), ("timeMs", json!(583_021))] {
+        for (k, want) in [("party", json!([who("a", "Ana"), who("b", "Bia")])), ("class", json!("demon-hunter")), ("tier", json!(101)), ("timeMs", json!(583_021))] {
             is(r, k, want);
         }
+    }
+
+    #[test]
+    fn what_fits() {
+        let (kept, used, out) = fitting(vec![json!("abcd"), json!("ef"), json!("g")], 12);
+        assert_eq!((kept.len(), used, out), (2, 12, 1));
     }
 
     #[test]
