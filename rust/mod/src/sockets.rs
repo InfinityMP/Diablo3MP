@@ -269,6 +269,8 @@ impl Sock {
                 } else if relay::through_server(self.s, real) {
                     wrapped = Some(relay::wrap(real, b));
                     Some(native(server))
+                } else if relay::blocked() {
+                    return Ok(b.len().min(1 << 30) as i32); // (lost on the way, as far as anyone can tell)
                 } else {
                     Some(native(real))
                 }
@@ -298,7 +300,13 @@ impl Sock {
         }
         // (room for the relay's header in front of a full packet)
         let mut room = vec![0u8; b.len().min(1 << 16) + relay::HEAD];
-        let (n, from) = self.recv_raw(&mut room, flags)?;
+        let (n, from) = loop {
+            let (n, from) = self.recv_raw(&mut room, flags)?;
+            let direct = from.ip() != &SERVER;
+            if !(direct && relay::blocked()) {
+                break (n, from);
+            }
+        };
         let got = &room[..n as usize];
         let (packet, from) = match relay::unwrap(got).filter(|_| from == SocketAddrV4::new(SERVER, GAME_LOBBY)) {
             Some(player) => {

@@ -5,7 +5,8 @@
 //! to them, or when they already send through the server, packets to them go to the server, wrapped:
 //!   MAGIC, the other player's address (4 bytes and the port, low byte first), the packet
 //! and the server sends them on with the sender's address in its place. The game sees neither: to it, the packets come
-//! and go as before. D3MP_RELAY=always sends everything through the server (for testing).
+//! and go as before. For testing: D3MP_RELAY=always sends everything through the server, and D3MP_RELAY=blocked drops
+//! every packet between players that does not go through it, as a strict router would, so the switch can be seen.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -28,9 +29,18 @@ struct Peer {
 /// By socket and the other player's address.
 static PEERS: Mutex<Option<HashMap<(usize, SocketAddrV4), Peer>>> = Mutex::new(None);
 
+fn setting() -> &'static str {
+    static SETTING: OnceLock<String> = OnceLock::new();
+    SETTING.get_or_init(|| std::env::var("D3MP_RELAY").unwrap_or_default())
+}
+
 fn always() -> bool {
-    static ALWAYS: OnceLock<bool> = OnceLock::new();
-    *ALWAYS.get_or_init(|| std::env::var("D3MP_RELAY").is_ok_and(|v| v == "always"))
+    setting() == "always"
+}
+
+/// D3MP_RELAY=blocked: packets between players that do not go through the server are lost.
+pub fn blocked() -> bool {
+    setting() == "blocked"
 }
 
 fn with<T>(f: impl FnOnce(&mut HashMap<(usize, SocketAddrV4), Peer>) -> T) -> T {
