@@ -39,12 +39,12 @@ fn parse(text: &str) -> Vec<Friend> {
 }
 
 fn ask() -> Result<Vec<Friend>, String> {
+    let token = account::token(0).ok_or("not signed in")?;
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let to = SocketAddr::V4(SocketAddrV4::new(config().server, sockets::REAL_AUTH));
     let s = TcpStream::connect_timeout(&to, EVERY).map_err(|e| text(&e))?;
     s.set_read_timeout(Some(EVERY)).and_then(|()| s.set_write_timeout(Some(EVERY))).map_err(|e| text(&e))?;
     let mut s = tls::connector()?.connect(tls::NAME, s).map_err(|e| text(&e))?;
-    let token = account::token(config().id);
     write!(s, "GET /friends HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n", tls::NAME).map_err(|e| text(&e))?;
     let mut answer = Vec::new();
     s.take(256 << 10).read_to_end(&mut answer).map_err(|e| text(&e))?;

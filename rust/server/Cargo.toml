@@ -7,7 +7,11 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 demonware = { path = "../demonware" }
+# Checks Infinity's identity tokens
+identity-token = { git = "https://github.com/InfinityMP/NobodyPlaysLonelyNow", rev = "5a996f66dffc038352562a42e7ff896ad9a71edd" }
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 rustls-pemfile = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }

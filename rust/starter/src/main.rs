@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! diablo3mp <game folder> <server address> <ca.pem> <player name> [save folder]
+//! diablo3mp <game folder> <settings file> [save folder]
 //!
-//! Starts Diablo III Recomp with diablo3mp_mod.dll (next to this program) loaded. The game's files are not changed. The
-//! account id is made once and kept in the save folder.
+//! Starts Diablo III Recomp with diablo3mp_mod.dll (next to this program) loaded. The game's files are not changed.
+//! The settings file:
+//!   server    the Diablo3MP server, https://<host>:8460
+//!   identity  the Identity Provider the player's account is at
+//!   pin_name  the player's gamertag
+//!   pin       this device's key for it
+//!   ca        (optional) the server's certificate authority; ca.pem next to the settings file if not given
 
 use std::error::Error;
 use std::ffi::OsStr;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -69,24 +75,39 @@ unsafe fn resume(child: &Child) -> Result<(), &'static str> {
     resumed.then_some(()).ok_or("the game cannot be started")
 }
 
-fn account_id(save: &Path) -> Result<String, Box<dyn Error>> {
-    let file = save.join("diablo3mp-account.txt");
-    if let Ok(id) = std::fs::read_to_string(&file) {
-        return Ok(id.trim().to_string());
+/// What the settings file says about playing online. The launcher writes it before each start: "key = value" lines.
+struct Settings(String);
+
+impl Settings {
+    fn get(&self, key: &str) -> Option<&str> {
+        let lines = self.0.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.starts_with([';', '#']));
+        let mut pairs = lines.filter_map(|l| l.split_once('='));
+        pairs.find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().trim_matches('"')).filter(|v| !v.is_empty())
     }
-    // Random keys of the standard library's hasher; the top bits are cleared so that ids stay plain positive numbers
-    use std::hash::{BuildHasher, Hasher};
-    let id = std::collections::hash_map::RandomState::new().build_hasher().finish() >> 4 | 1 << 59;
-    let id = format!("{:016x}", id & !7);
-    std::fs::write(&file, &id)?;
-    Ok(id)
+
+    fn need(&self, key: &str) -> Result<&str, String> {
+        self.get(key).ok_or_else(|| format!("the settings file has no {key}"))
+    }
 }
 
+/// The server's own URL and its address.
+fn server(url: &str) -> Result<(String, Ipv4Addr), Box<dyn Error>> {
+    let url = url.trim_end_matches('/');
+    let host = url.strip_prefix("https://").and_then(|u| u.strip_suffix(":8460")).ok_or("server must be https://<host>:8460")?;
+    let found = (host, 8460).to_socket_addrs()?.find_map(|a| match a {
+        SocketAddr::V4(a) => Some(*a.ip()),
+        _ => None,
+    });
+    Ok((url.into(), found.ok_or("the server has no IPv4 address")?))
+}
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [game, server, ca, name, save @ ..] = &args[..] else {
-        return Err("usage: diablo3mp <game folder> <server address> <ca.pem> <player name> [save folder]".into());
+    let [game, settings, save @ ..] = &args[..] else {
+        return Err("usage: diablo3mp <game folder> <settings file> [save folder]".into());
     };
+    let file = absolute(settings)?;
+    let settings = Settings(std::fs::read_to_string(&file).map_err(|e| format!("the settings file: {e}"))?);
+    let (endpoint, address) = server(settings.need("server")?)?;
     let game = absolute(game)?;
     let data = game.join("data");
     let save = match save.first() {
@@ -101,10 +122,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let log = std::fs::File::create(save.join("game.log"))?;
     let mut child = Command::new(game.join("bin").join("lasrecomp.exe"))
         .current_dir(&data)
-        .env("D3MP_SERVER", server)
-        .env("D3MP_CA", absolute(ca)?)
-        .env("D3MP_NAME", name)
-        .env("D3MP_ID", account_id(&save)?)
+        .env("D3MP_SERVER", address.to_string())
+        .env("D3MP_ENDPOINT", endpoint)
+        .env("D3MP_CA", file.with_file_name(settings.get("ca").unwrap_or("ca.pem")))
+        .env("D3MP_IDENTITY", settings.need("identity")?.trim_end_matches('/'))
+        .env("D3MP_NAME", settings.need("pin_name")?)
+        .env("D3MP_KEY", settings.need("pin")?)
         .env("D3MP_LOG", save.join("diablo3mp.log"))
         .env("LARECOMP_SAVE_DIR", &save)
         .env("D3_MENU_ALL", "1") // (the runtime hides the online menus)

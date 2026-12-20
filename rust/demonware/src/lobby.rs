@@ -1,6 +1,6 @@
 //! The lobby: one encrypted TCP connection per player, and the remote tasks the game calls over it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,8 @@ const PUSH_MESSAGE: u32 = 21;
 enum Out {
     Sealed(u8, Vec<u8>),
     KeepAlive,
+    /// Ends the connection.
+    End,
 }
 
 struct Online {
@@ -47,8 +49,6 @@ struct Presence {
 #[derive(Default)]
 struct State {
     online: HashMap<u64, Online>,
-    /// Every player who has been here since the server started.
-    known: BTreeMap<u64, String>,
     games: Games,
     /// (player, context): kept while the server runs.
     user_data: HashMap<(u64, String), Vec<u8>>,
@@ -75,14 +75,25 @@ impl Lobby {
         self.state.lock().unwrap().online.values().any(|o| o.ip == ip)
     }
 
-    /// A player's friends, one per line: id in hex, 1 online or 0 not, name. On a local network everybody is
-    /// everybody's friend; with Infinity accounts, the list comes from there.
-    pub fn friends(&self, id: u64) -> String {
+    /// For the mod, a friend a line: id in hex, 1 online or 0 not, name.
+    pub fn friends(&self, list: &[(u64, String)]) -> String {
         let s = self.state.lock().unwrap();
         // (online once their presence is here: until then the game would ask for it without a pause)
         let online = |id| s.presence.contains_key(&id);
-        let others = s.known.iter().filter(|(k, _)| **k != id);
-        others.map(|(k, name)| format!("{k:016x} {} {name}\n", online(*k) as u8)).collect()
+        list.iter().map(|(id, name)| format!("{id:016x} {} {name}\n", online(*id) as u8)).collect()
+    }
+
+    /// The accounts connected now.
+    pub fn accounts(&self) -> HashSet<u64> {
+        self.state.lock().unwrap().online.values().map(|o| o.player.id & !7).collect()
+    }
+
+    /// Ends an account's connections and tickets.
+    pub fn expel(&self, account: u64) {
+        self.tickets.revoke(account);
+        for o in self.state.lock().unwrap().online.values().filter(|o| o.player.id & !7 == account) {
+            let _ = o.out.try_send(Out::End);
+        }
     }
 
     pub async fn serve(self: Arc<Self>, stream: TcpStream, ip: IpAddr) {
@@ -98,11 +109,7 @@ impl Lobby {
         log!("lobby: {name} connected");
 
         let (out, queue) = mpsc::channel(256);
-        {
-            let mut s = self.state.lock().unwrap();
-            s.online.insert(conn, Online { player: player.clone(), ip, out: out.clone() });
-            s.known.insert(player.id, name.clone());
-        }
+        self.state.lock().unwrap().online.insert(conn, Online { player: player.clone(), ip, out: out.clone() });
         let writer = tokio::spawn(write_loop(wr, d.from_server.clone(), queue));
         let who = Caller { conn, id: player.id };
         let why = tokio::select! {
@@ -320,6 +327,7 @@ async fn write_loop(mut wr: impl AsyncWriteExt + Unpin, keys: Keys, mut queue: m
     let mut seq = 0u32;
     while let Some(m) = queue.recv().await {
         let f = match m {
+            Out::End => return,
             Out::KeepAlive => vec![0; 4],
             Out::Sealed(inner, p) => {
                 seq = seq.wrapping_add(1);
@@ -403,8 +411,11 @@ mod tests {
             let mut r = Reader::new(&p);
             assert_eq!((r.u64().is_some(), r.u32(), r.u8(), r.u32(), r.u32()), (true, Some(0), Some(6), Some(1), Some(1)));
             assert!(r.u32().unwrap() > 1_700_000_000);
-            assert_eq!(lobby.friends(5), "");
-            assert_eq!(lobby.friends(6), "0000000000000005 0 Deckard\n");
+            assert_eq!(lobby.friends(&[(5, "Deckard".into())]), "0000000000000005 0 Deckard\n");
+            assert_eq!(lobby.accounts(), HashSet::from([0]));
+            lobby.expel(0);
+            assert!(read_frame(&mut c).await.is_err());
+            assert_eq!(lobby.tickets.find(&t), None);
         }
     }
 }

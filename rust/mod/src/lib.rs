@@ -3,8 +3,10 @@
 //! game's own online code reaches a Diablo3MP server. Set by the starter, for one run:
 //!   D3MP_SERVER  the server's IPv4 address
 //!   D3MP_CA      the file with the certificate authority to trust
-//!   D3MP_ID      the account id, in hex
-//!   D3MP_NAME    the player's name
+//!   D3MP_ENDPOINT  the server's own URL, which identity tokens are made for
+//!   D3MP_IDENTITY  the Identity Provider's URL
+//!   D3MP_NAME    the player's gamertag
+//!   D3MP_KEY     this device's key for it (taken out of the environment when read)
 //!   D3MP_LOG     the log file
 //!   D3MP_TRACE   (optional) also log the network calls
 //! Without D3MP_SERVER, nothing is changed.
@@ -15,6 +17,7 @@ compile_error!("Diablo3MP runs in the Windows x64 build of Diablo III Recomp");
 mod account;
 mod friends;
 mod host;
+mod identity;
 mod names;
 mod network;
 mod sockets;
@@ -29,8 +32,10 @@ use std::time::Instant;
 pub struct Config {
     pub server: Ipv4Addr,
     pub ca: String,
-    pub id: u64,
-    pub name: String,
+    pub endpoint: String,
+    pub identity: String,
+    pub gamertag: String,
+    pub key: String,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -90,9 +95,13 @@ fn load() -> Result<(), &'static str> {
         let _ = LOG.set((Mutex::new(f), Instant::now()));
     }
     let server: Ipv4Addr = server.parse().map_err(|_| "D3MP_SERVER is not an IPv4 address")?;
-    let id = var("D3MP_ID").and_then(|v| u64::from_str_radix(&v, 16).ok()).filter(|id| *id != 0).ok_or("no D3MP_ID")?;
     let ca = var("D3MP_CA").ok_or("no D3MP_CA")?;
-    let _ = CONFIG.set(Config { server, ca, id, name: var("D3MP_NAME").unwrap_or_else(|| "Player".into()) });
+    let endpoint = var("D3MP_ENDPOINT").ok_or("no D3MP_ENDPOINT")?;
+    let identity = var("D3MP_IDENTITY").ok_or("no D3MP_IDENTITY")?;
+    let gamertag = var("D3MP_NAME").ok_or("no D3MP_NAME")?;
+    let key = var("D3MP_KEY").ok_or("no D3MP_KEY")?;
+    std::env::remove_var("D3MP_KEY");
+    let _ = CONFIG.set(Config { server, ca, endpoint, identity, gamertag, key });
     unsafe { host::install()? };
     log!("Diablo3MP {}: server {server}", env!("CARGO_PKG_VERSION"));
     Ok(())

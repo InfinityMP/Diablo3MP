@@ -58,6 +58,11 @@ impl Tickets {
         Some(t)
     }
 
+    /// An account that may no longer play: its tickets, and its guests', end.
+    pub fn revoke(&self, account: u64) {
+        self.0.lock().unwrap().retain(|_, l| l.player.id & !7 != account);
+    }
+
     pub fn find(&self, t: &[u8; SIZE]) -> Option<Player> {
         let live = self.0.lock().unwrap();
         let l = live.get(&key(t))?;

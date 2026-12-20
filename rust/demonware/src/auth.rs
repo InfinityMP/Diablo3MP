@@ -46,27 +46,42 @@ pub fn admit(req: &SignIn, player: Player, tickets: &Tickets) -> Option<String> 
     ))
 }
 
-/// Takes the token at its word: sub is the account id in hex, d3mp_name the name. Only for servers on a local network.
-pub fn unproven(token: &str) -> Option<Player> {
-    let claims = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
-    let claims: Value = serde_json::from_slice(&claims).ok()?;
-    let id = u64::from_str_radix(claims["sub"].as_str()?, 16).ok().filter(|id| *id != 0)?;
-    let name: String = claims["d3mp_name"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(16).collect();
-    Some(Player { id, name: if name.trim().is_empty() { "Player".into() } else { name } })
+/// What the mod puts in the game's account token: the player's Infinity identity token, to be checked, and which player
+/// on that computer it is (0 the account's owner, then the guests next to them).
+#[derive(Clone, Debug)]
+pub struct Carried {
+    pub identity: String,
+    pub guest: u8,
 }
 
+pub fn carried(token: &str) -> Option<Carried> {
+    let claims = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let guest = claims["d3mp_guest"].as_u64().unwrap_or(0);
+    Some(Carried { identity: claims["d3mp_identity"].as_str()?.into(), guest: u8::try_from(guest).ok().filter(|g| *g < 4)? })
+}
+
+/// The number the game knows an Infinity account by: 60 bits of its id (32 hex digits) with the top one set, and the
+/// last 3 left for guests. The mod makes the same.
+pub fn account_id(uid: &str) -> Option<u64> {
+    let first = uid.get(..16).filter(|_| uid.len() == 32)?;
+    Some((u64::from_str_radix(first, 16).ok()? >> 4 | 1 << 59) & !7)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn signs_in() {
-        let token = format!("e30.{}.x", URL_SAFE_NO_PAD.encode(r#"{"sub":"00000000000000ff","d3mp_name":"Tyrael"}"#));
+        let token = format!("e30.{}.x", URL_SAFE_NO_PAD.encode(r#"{"d3mp_identity":"nplnid1.a.b","d3mp_guest":1}"#));
         let body = serde_json::json!({"auth_task":"78","iv_seed":"123","title_id":"5745",
             "extra_data": serde_json::json!({"token": token, "username": "x"}).to_string()});
         let req = parse(body.to_string().as_bytes()).unwrap();
-        let p = unproven(&req.token).unwrap();
-        assert_eq!(p, Player { id: 255, name: "Tyrael".into() });
+        let c = carried(&req.token).unwrap();
+        assert_eq!((c.identity.as_str(), c.guest), ("nplnid1.a.b", 1));
+        assert_eq!(account_id("0123456789abcdef0123456789abcdef"), Some(0x0812_3456_789a_bcd8));
+        assert_eq!(account_id("0123"), None);
+        let p = Player { id: 255, name: "Tyrael".into() };
         let tickets = Tickets::default();
         let reply = admit(&req, p.clone(), &tickets).unwrap();
         assert!(reply.starts_with(r#"{"auth_task":"79","code":"700","iv_seed":"123","client_ticket":""#));
