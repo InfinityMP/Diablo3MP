@@ -245,6 +245,8 @@ pub fn export(store: &Store) -> rusqlite::Result<Value> {
     let (players, _, players_out) = fitting(players.into_iter().map(|p| p.1).collect(), MAX_ALL - used);
     Ok(json!({
         "format": 1,
+        // (when it was made; a job that tells changes leaves it out)
+        "at": now(),
         "season": SEASON,
         "players": players,
         "boards": boards,
@@ -314,7 +316,11 @@ mod tests {
         s.put(9, "hero-00112233445566aa", &saved).unwrap(); // (a guest's)
 
         let v = export(&s).unwrap();
-        assert_eq!(v, export(&s).unwrap());
+        let same = |mut v: Value| {
+            v.as_object_mut().unwrap().remove("at");
+            v
+        };
+        assert_eq!(same(v.clone()), same(export(&s).unwrap()));
         assert_eq!(v["players"].as_array().unwrap().len(), 1);
         assert_eq!((&v["players"][0]["uid"], &v["players"][0]["name"]), (&json!("a"), &json!("Ana")));
         assert_eq!(v["leftOut"], json!({"players": 0, "boards": 0}));
