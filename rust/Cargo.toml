@@ -1,0 +1,11 @@
+# Diablo3MP: the DemonWare server (demonware, server) and the mod for Diablo3Recomp (mod, starter).
+[workspace]
+resolver = "2"
+members = ["demonware", "server", "mod", "starter"]
+
+[workspace.package]
+version = "0.1.0"   # = VERSION
+edition = "2021"
+
+[profile.release]
+panic = "unwind"

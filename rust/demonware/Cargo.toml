@@ -1,0 +1,16 @@
+[package]
+name = "demonware"
+description = "DemonWare for Diablo III: sign-in, encrypted lobby, remote tasks, NAT discovery"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+hmac = "0.12"
+rand = "0.8"
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

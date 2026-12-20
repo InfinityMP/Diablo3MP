@@ -1,0 +1,28 @@
+# Local only. Never commit game data, private notes, or anything a running server owns.
+
+# Notes, plans, assistants' files
+.ai/
+.claude/
+CLAUDE.md
+research/
+scratch/
+local/
+*-PLAN.md
+
+# A server's keys, certificates, settings and data
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.db
+*.db-shm
+*.db-wal
+diablo3mp-data/
+deploy/private/
+
+# Logs, builds
+*.log
+rust/target/

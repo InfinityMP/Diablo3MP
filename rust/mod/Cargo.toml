@@ -1,0 +1,15 @@
+[package]
+name = "diablo3mp-mod"
+description = "Diablo3MP: takes Diablo III Recomp online. Loaded into the game, so GPL-2.0 compatible: nothing AGPL or GPL-3 here"
+version.workspace = true
+edition.workspace = true
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "diablo3mp_mod"
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+native-tls = "0.2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
