@@ -6,6 +6,7 @@ pub const T_BOOL: u8 = 0x01;
 pub const T_U8: u8 = 0x03;
 pub const T_I32: u8 = 0x07;
 pub const T_U32: u8 = 0x08;
+pub const T_I64: u8 = 0x09;
 pub const T_U64: u8 = 0x0A;
 pub const T_STRING: u8 = 0x10;
 pub const T_BLOB: u8 = 0x13;
@@ -17,6 +18,11 @@ const T_ARRAY: u8 = 100;
 pub struct Writer(pub Vec<u8>);
 
 impl Writer {
+    #[cfg(test)]
+    pub fn bool(&mut self, v: bool) -> &mut Self {
+        self.0.extend([T_BOOL, v as u8]);
+        self
+    }
     pub fn u8(&mut self, v: u8) -> &mut Self {
         self.0.extend([T_U8, v]);
         self
@@ -28,6 +34,11 @@ impl Writer {
     }
     pub fn u64(&mut self, v: u64) -> &mut Self {
         self.0.push(T_U64);
+        self.0.extend(v.to_le_bytes());
+        self
+    }
+    pub fn i64(&mut self, v: i64) -> &mut Self {
+        self.0.push(T_I64);
         self.0.extend(v.to_le_bytes());
         self
     }
@@ -82,6 +93,9 @@ impl<'a> Reader<'a> {
     }
     pub fn u64(&mut self) -> Option<u64> {
         self.fixed(T_U64).map(u64::from_le_bytes)
+    }
+    pub fn i64(&mut self) -> Option<i64> {
+        self.fixed(T_I64).map(i64::from_le_bytes)
     }
     pub fn string(&mut self) -> Option<String> {
         if self.peek()? != T_STRING {
@@ -193,7 +207,7 @@ fn scalar_size(tag: u8) -> Option<usize> {
         T_BOOL | 0x02 | T_U8 => 1,
         0x04..=0x06 => 2,
         T_I32 | T_U32 | 0x0D => 4,
-        0x09 | T_U64 | 0x0E => 8,
+        T_I64 | T_U64 | 0x0E => 8,
         _ => return None,
     })
 }
@@ -237,7 +251,7 @@ pub fn describe(b: &[u8]) -> String {
         .map(|v| match v.tag {
             T_STRING => format!("str[{}]", v.n),
             T_BLOB | T_STRUCT => format!("blob[{}]", v.n),
-            0x09 | T_U64 if !(0..=u32::MAX as i64).contains(&v.n) => "id".into(),
+            T_I64 | T_U64 if !(0..=u32::MAX as i64).contains(&v.n) => "id".into(),
             _ => v.n.to_string(),
         })
         .collect::<Vec<_>>()

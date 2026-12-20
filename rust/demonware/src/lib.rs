@@ -3,10 +3,13 @@
 
 pub mod auth;
 mod channel;
+pub mod export;
 mod files;
 mod games;
 pub mod lobby;
 pub mod nat;
+mod stats;
+pub mod store;
 pub mod ticket;
 mod wire;
 

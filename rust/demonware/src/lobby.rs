@@ -14,8 +14,9 @@ use tokio::time::timeout;
 use crate::channel::{self, Derived, Keys};
 use crate::games::{Caller, Games};
 use crate::ticket::{self, Player, Tickets};
+use crate::store::Store;
 use crate::wire::{self, Reader, Writer};
-use crate::{files, log};
+use crate::{files, log, stats};
 
 const HANDSHAKE: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(30 * 60);
@@ -23,7 +24,7 @@ const WRITE: Duration = Duration::from_secs(15);
 const MAX_FRAME: u32 = 1 << 20;
 const MAX_STORED: usize = 64 << 10;
 const MAX_MESSAGE: usize = 4096;
-const MAX_IDS: usize = 512;
+pub(crate) const MAX_IDS: usize = 512;
 const PUSH_MESSAGE: u32 = 21;
 
 /// What waits to be written to a player.
@@ -55,9 +56,9 @@ struct State {
     presence: HashMap<u64, Presence>,
 }
 
-#[derive(Default)]
 pub struct Lobby {
     pub tickets: Tickets,
+    store: Store,
     state: Mutex<State>,
     connections: AtomicU64,
 }
@@ -70,6 +71,10 @@ struct Request<'a> {
 }
 
 impl Lobby {
+    pub fn new(store: Store) -> Self {
+        Lobby { tickets: Tickets::default(), store, state: Mutex::default(), connections: AtomicU64::default() }
+    }
+
     /// Whether a connected player has this address.
     pub fn knows(&self, ip: IpAddr) -> bool {
         self.state.lock().unwrap().online.values().any(|o| o.ip == ip)
@@ -107,6 +112,9 @@ impl Lobby {
         };
         let name = player.name.clone();
         log!("lobby: {name} connected");
+        if let Err(e) = self.store.seen(player.id, &name) {
+            log!("store: {e}");
+        }
 
         let (out, queue) = mpsc::channel(256);
         self.state.lock().unwrap().online.insert(conn, Online { player: player.clone(), ip, out: out.clone() });
@@ -218,8 +226,13 @@ impl Lobby {
 
     /// Every task gets an answer: one left open ends the game's whole session.
     fn task(&self, who: Caller, player: &Player, mut r: Request) -> Vec<u8> {
-        let mut s = self.state.lock().unwrap();
         let task = r.task;
+        if stats::knows(r.service, task) {
+            let (reply, note) = stats::task(&self.store, who.id, r.service, task, &mut r.args);
+            log!("lobby: {}: task {}/{task}: {note}", player.name, r.service);
+            return reply;
+        }
+        let mut s = self.state.lock().unwrap();
         let (reply, note) = match (r.service, task) {
             (6, 14) => send_message(&s, player, &mut r.args),
             (10, 21) => {
@@ -291,7 +304,6 @@ impl Lobby {
                 }
                 (wire::rows(task, n, &w), format!("presence asked: {n} of {asked}"))
             }
-            // Leaderboards, hero uploads, counters and the rest: nobody knows their layouts yet.
             _ => (wire::empty(task), format!("not known, answered empty; args {}", wire::describe(r.raw_args))),
         };
         log!("lobby: {}: task {}/{task}: {note}", player.name, r.service);
@@ -368,7 +380,7 @@ mod tests {
     /// Plays the game's side of the handshake, then asks for the server time.
     #[tokio::test]
     async fn a_client_connects() {
-        let lobby = Arc::new(Lobby::default());
+        let lobby = Arc::new(Lobby::new(Store::in_memory().unwrap()));
         let t = lobby.tickets.issue(Player { id: 5, name: "Deckard".into() }).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();

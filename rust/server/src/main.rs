@@ -1,20 +1,31 @@
-//! diablo3mp-server <address players reach it on> <Identity Provider's URL> [data folder]
+//! diablo3mp-server <address or name players reach it on> <Identity Provider's URL> [data folder]
+//! diablo3mp-server export <data folder>
 //!
 //! TCP 8460 sign-in (TLS), TCP 8461 lobby, UDP 8461 NAT check. It makes its own certificate authority in the data folder
-//! the first time; players need its ca.pem.
+//! the first time; players need its ca.pem. Scores and heroes are kept in its diablo3mp.db.
 //!
-//! Players are Infinity accounts, proven by the Identity Provider's tokens for https://<address>:8460. Only local
-//! networks for now: players cannot reach each other across the internet yet.
+//! Players are Infinity accounts, proven by the Identity Provider's tokens for https://<address or name>:8460. With a
+//! local address, only local players get in. With any other, the server listens on all its addresses.
+//!
+//! A server open to the internet can be listed for players' launchers, by these in its environment:
+//!   D3MP_BEHOLDER  the Beholder's URL
+//!   D3MP_NAME      the server's name there
+//!   D3MP_REGION    (optional) its region, such as sa-east
+//!
+//! export prints what a website shows (leaderboards and heroes) as JSON, also while the server runs.
 
+mod announce;
 mod identity;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use demonware::lobby::Lobby;
-use demonware::{auth, log, nat};
+use demonware::store::Store;
+use demonware::{auth, export, log, nat};
 use identity::Identity;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -28,6 +39,48 @@ const LOBBY_PORT: u16 = 8461;
 /// The name in the certificate; the mod checks it.
 const TLS_NAME: &str = "diablo3mp.local";
 const MAX_REQUEST: usize = 64 << 10;
+/// Connections open at once from one address: a few players behind one router.
+const MAX_FROM_ONE: usize = 24;
+const MAX_OPEN: usize = 4000;
+const DATABASE: &str = "diablo3mp.db";
+
+/// The connections open now, by address.
+#[derive(Default, Clone)]
+struct Open(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct Counted(Open, IpAddr);
+
+impl Open {
+    fn enter(&self, ip: IpAddr) -> Option<Counted> {
+        let mut all = self.0.lock().unwrap();
+        if all.values().sum::<usize>() >= MAX_OPEN || all.get(&ip).is_some_and(|n| *n >= MAX_FROM_ONE) {
+            return None;
+        }
+        *all.entry(ip).or_default() += 1;
+        Some(Counted(self.clone(), ip))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let mut all = self.0 .0.lock().unwrap();
+        if let Some(n) = all.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// The IPv4 address of a host, which may be one itself.
+fn address(host: &str) -> Result<Ipv4Addr, Error> {
+    let found = (host, AUTH_PORT).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.find_map(|a| match a {
+        SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => None,
+    });
+    Ok(found.ok_or_else(|| format!("{host} has no usable IPv4 address"))?)
+}
 
 fn local(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local())
@@ -38,7 +91,7 @@ fn certificate(dir: &Path) -> Result<rustls::ServerConfig, Error> {
     if !(ca.exists() && cert.exists() && key.exists()) {
         std::fs::create_dir_all(dir)?;
         let mut p = rcgen::CertificateParams::default();
-        p.distinguished_name.push(rcgen::DnType::CommonName, "Diablo3MP local server");
+        p.distinguished_name.push(rcgen::DnType::CommonName, "Diablo3MP server");
         p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
         p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
         let ca_key = rcgen::KeyPair::generate()?;
@@ -103,7 +156,12 @@ async fn admit(body: &[u8], lobby: &Lobby, identity: Arc<Identity>) -> Result<St
 }
 
 async fn sign_in(stream: TcpStream, tls: TlsAcceptor, lobby: &Lobby, identity: Arc<Identity>) -> Result<(), Error> {
-    let mut s = tls.accept(stream).await?;
+    let mut s = match tls.accept(stream).await {
+        Ok(s) => s,
+        // (a launcher or starter only looked whether the server is there)
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
     let (what, token, body) = request(&mut s).await?;
     let reply = if what == "GET /friends" {
         let list = match auth::carried(&token) {
@@ -140,34 +198,51 @@ async fn sign_in(stream: TcpStream, tls: TlsAcceptor, lobby: &Lobby, identity: A
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
-    let (ip, url) = match (args.next().and_then(|a| a.parse::<Ipv4Addr>().ok()), args.next()) {
-        (Some(ip), Some(url)) if url.starts_with("http") => (ip, url),
-        _ => return Err("usage: diablo3mp-server <address players reach it on> <Identity Provider's URL> [data folder]".into()),
+    let (host, url) = match (args.next(), args.next()) {
+        (Some(what), Some(data)) if what == "export" => {
+            let file = Path::new(&data).join(DATABASE);
+            if !file.exists() {
+                return Err(format!("{} does not exist", file.display()).into());
+            }
+            println!("{}", export::export(&Store::open(&file)?)?);
+            return Ok(());
+        }
+        (Some(host), Some(url)) if url.starts_with("http") => (host.to_ascii_lowercase(), url),
+        _ => return Err("usage: diablo3mp-server <address or name players reach it on> <Identity Provider's URL> [data folder]".into()),
     };
-    if !local(ip.into()) {
-        return Err("only local addresses for now".into());
-    }
+    let ip = address(&host)?;
+    let only_local = local(ip.into());
+    let bind = if only_local { ip } else { Ipv4Addr::UNSPECIFIED };
     let data = args.next().unwrap_or_else(|| "diablo3mp-data".into());
     let tls = TlsAcceptor::from(Arc::new(certificate(Path::new(&data))?));
-    let lobby = Arc::new(Lobby::default());
-    let sign_ins = TcpListener::bind((ip, AUTH_PORT)).await?;
-    let lobbies = TcpListener::bind((ip, LOBBY_PORT)).await?;
-    let udp = UdpSocket::bind((ip, LOBBY_PORT)).await?;
-    let identity = Arc::new(Identity::new(&url, format!("https://{ip}:{AUTH_PORT}")));
+    let lobby = Arc::new(Lobby::new(Store::open(&Path::new(&data).join(DATABASE))?));
+    let open = Open::default();
+    let sign_ins = TcpListener::bind((bind, AUTH_PORT)).await?;
+    let lobbies = TcpListener::bind((bind, LOBBY_PORT)).await?;
+    let udp = UdpSocket::bind((bind, LOBBY_PORT)).await?;
+    let endpoint = format!("https://{host}:{AUTH_PORT}");
+    let listing = if only_local { None } else { announce::Listing::from_environment(Path::new(&data), &endpoint, &url)? };
+    let identity = Arc::new(Identity::new(&url, endpoint));
     log!("Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow");
-    log!("Diablo3MP server {} on {ip}: sign-in {AUTH_PORT}, lobby {LOBBY_PORT} (local networks only)", env!("CARGO_PKG_VERSION"));
+    let who = if only_local { "local players only" } else { "open to the internet" };
+    log!("Diablo3MP server {} on {host} ({ip}): sign-in {AUTH_PORT}, lobby {LOBBY_PORT}, {who}", env!("CARGO_PKG_VERSION"));
 
     let (i, l) = (identity.clone(), lobby.clone());
     std::thread::spawn(move || i.watch(&l));
+    if let Some(listing) = listing {
+        let l = lobby.clone();
+        std::thread::spawn(move || listing.keep(&l));
+    }
     let l = lobby.clone();
     tokio::spawn(async move { nat::serve(udp, SocketAddrV4::new(ip, LOBBY_PORT), &l).await });
     loop {
         tokio::select! {
             r = sign_ins.accept() => {
                 let Ok((s, from)) = r else { continue };
-                if !local(from.ip()) { continue }
+                let Some(counted) = open.enter(from.ip()).filter(|_| !only_local || local(from.ip())) else { continue };
                 let (tls, lobby, identity) = (tls.clone(), lobby.clone(), identity.clone());
                 tokio::spawn(async move {
+                    let _counted = counted;
                     match tokio::time::timeout(Duration::from_secs(20), sign_in(s, tls, &lobby, identity)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => log!("sign-in: {e}"),
@@ -177,8 +252,12 @@ async fn main() -> Result<(), Error> {
             }
             r = lobbies.accept() => {
                 let Ok((s, from)) = r else { continue };
-                if !local(from.ip()) { continue }
-                tokio::spawn(lobby.clone().serve(s, from.ip()));
+                let Some(counted) = open.enter(from.ip()).filter(|_| !only_local || local(from.ip())) else { continue };
+                let play = lobby.clone().serve(s, from.ip());
+                tokio::spawn(async move {
+                    let _counted = counted;
+                    play.await;
+                });
             }
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }

@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! diablo3mp <game folder> <settings file> [save folder]
+//! Sets up Diablo III Recomp from the player's game files, and starts it with diablo3mp_mod.dll (next to this program)
+//! loaded. The game's own files are not changed.
 //!
-//! Starts Diablo III Recomp with diablo3mp_mod.dll (next to this program) loaded. The game's files are not changed.
-//! The settings file:
+//!   diablo3mp setup --install <folder> [--game <nsp> --update <nsp> --keys <prod.keys>] [--dlc <folder>]
+//!   diablo3mp play --install <folder> [--settings <file>] [--save <folder>]
+//!
+//! setup: see setup.rs. play ends with the game, and with its exit code. The settings file (settings.ini next to this
+//! program if not given):
 //!   server    the Diablo3MP server, https://<host>:8460
 //!   identity  the Identity Provider the player's account is at
 //!   pin_name  the player's gamertag
 //!   pin       this device's key for it
 //!   ca        (optional) the server's certificate authority; ca.pem next to the settings file if not given
+//! Without a server, a player or an answer from the server, the game starts without the mod, for playing offline.
+
+mod setup;
 
 use std::error::Error;
-use std::ffi::OsStr;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{absolute, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
@@ -100,47 +108,116 @@ fn server(url: &str) -> Result<(String, Ipv4Addr), Box<dyn Error>> {
     });
     Ok((url.into(), found.ok_or("the server has no IPv4 address")?))
 }
-fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [game, settings, save @ ..] = &args[..] else {
-        return Err("usage: diablo3mp <game folder> <settings file> [save folder]".into());
-    };
-    let file = absolute(settings)?;
-    let settings = Settings(std::fs::read_to_string(&file).map_err(|e| format!("the settings file: {e}"))?);
+
+/// "--name value" or "--name=value"
+pub struct Args(Vec<(String, OsString)>);
+
+impl Args {
+    fn read(mut list: impl Iterator<Item = OsString>) -> Result<Args, String> {
+        let mut found = Vec::new();
+        while let Some(a) = list.next() {
+            let wide: Vec<u16> = a.encode_wide().collect();
+            let end = wide.iter().position(|c| *c == b'=' as u16).unwrap_or(wide.len());
+            let name = OsString::from_wide(&wide[..end]).to_string_lossy().into_owned();
+            let name = name.strip_prefix("--").ok_or_else(|| format!("{name}: not an option"))?.to_string();
+            let value = match wide.get(end + 1..) {
+                Some(v) => OsString::from_wide(v),
+                None => list.next().ok_or_else(|| format!("--{name} needs a value"))?,
+            };
+            found.push((name, value));
+        }
+        Ok(Args(found))
+    }
+
+    /// None also when the value is empty.
+    pub fn path(&self, name: &str) -> Option<&Path> {
+        self.0.iter().find(|(n, v)| n == name && !v.is_empty()).map(|(_, v)| Path::new(v))
+    }
+}
+
+/// What the mod needs for playing online, or why it cannot be.
+fn online(file: &Path) -> Result<Vec<(&'static str, OsString)>, Box<dyn Error>> {
+    let settings = Settings(std::fs::read_to_string(file).map_err(|e| format!("the settings file: {e}"))?);
+    let (name, key) = (settings.need("pin_name")?, settings.need("pin")?);
+    let identity = settings.need("identity")?.trim_end_matches('/');
     let (endpoint, address) = server(settings.need("server")?)?;
-    let game = absolute(game)?;
-    let data = game.join("data");
-    let save = match save.first() {
-        Some(s) => absolute(s)?,
-        None => data.join("save"),
-    };
+    let ca = file.with_file_name(settings.get("ca").unwrap_or("ca.pem"));
+    if !ca.exists() {
+        return Err("the server's ca.pem is missing".into());
+    }
+    TcpStream::connect_timeout(&(address, 8460).into(), Duration::from_secs(4)).map_err(|e| format!("the server does not answer: {e}"))?;
+    Ok(vec![
+        ("D3MP_SERVER", address.to_string().into()),
+        ("D3MP_ENDPOINT", endpoint.into()),
+        ("D3MP_CA", ca.into()),
+        ("D3MP_IDENTITY", identity.into()),
+        ("D3MP_NAME", name.into()),
+        ("D3MP_KEY", key.into()),
+        ("D3_MENU_ALL", "1".into()), // (the runtime hides the online menus)
+    ])
+}
+
+fn play(args: &Args) -> Result<i32, Box<dyn Error>> {
+    let install = absolute(args.path("install").ok_or("play needs --install")?)?;
+    let data = install.join("data");
+    if !data.join("extracted").join("lasgame.dll").exists() {
+        return Err("The game is not set up yet.".into());
+    }
+    let program = std::env::current_exe()?;
+    let dll: PathBuf = program.with_file_name("diablo3mp_mod.dll");
+    let file = args.path("settings").map_or(Ok(program.with_file_name("settings.ini")), absolute)?;
+    let save = args.path("save").map_or(Ok(data.join("save")), absolute)?;
     std::fs::create_dir_all(&save)?;
-    let dll: PathBuf = std::env::current_exe()?.with_file_name("diablo3mp_mod.dll");
-    if !dll.exists() {
-        return Err("diablo3mp_mod.dll is not next to this program".into());
+    let online = online(&file).inspect_err(|e| println!("playing offline: {e}")).ok();
+    if online.is_some() && !dll.exists() {
+        return Err("diablo3mp_mod.dll is not next to this program.".into());
     }
     let log = std::fs::File::create(save.join("game.log"))?;
-    let mut child = Command::new(game.join("bin").join("lasrecomp.exe"))
+    let mut child = Command::new(install.join("bin").join("lasrecomp.exe"))
         .current_dir(&data)
-        .env("D3MP_SERVER", address.to_string())
-        .env("D3MP_ENDPOINT", endpoint)
-        .env("D3MP_CA", file.with_file_name(settings.get("ca").unwrap_or("ca.pem")))
-        .env("D3MP_IDENTITY", settings.need("identity")?.trim_end_matches('/'))
-        .env("D3MP_NAME", settings.need("pin_name")?)
-        .env("D3MP_KEY", settings.need("pin")?)
-        .env("D3MP_LOG", save.join("diablo3mp.log"))
         .env("LARECOMP_SAVE_DIR", &save)
-        .env("D3_MENU_ALL", "1") // (the runtime hides the online menus)
+        .env("LARECOMP_NO_LAUNCHER", "1")
+        .env("D3MP_LOG", save.join("diablo3mp.log"))
+        .envs(online.iter().flatten().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .creation_flags(CREATE_SUSPENDED)
         .spawn()?;
-    let started = unsafe { load_into(child.as_raw_handle() as HANDLE, &dll).and_then(|()| resume(&child)) };
-    if let Err(e) = started {
+    let loaded = if online.is_some() { unsafe { load_into(child.as_raw_handle() as HANDLE, &dll) } } else { Ok(()) };
+    if let Err(e) = loaded.and_then(|()| unsafe { resume(&child) }) {
         let _ = child.kill();
         return Err(e.into());
     }
-    println!("{}", child.id());
-    Ok(())
+    println!("playing {}", child.id());
+    Ok(child.wait()?.code().unwrap_or(1))
+}
+
+fn main() {
+    let mut list = std::env::args_os().skip(1);
+    let what = list.next().unwrap_or_default();
+    let done = Args::read(list).map_err(Into::into).and_then(|args| match what.to_str() {
+        Some("setup") => setup::run(&args).map(|()| 0),
+        Some("play") => play(&args),
+        _ => Err("usage: diablo3mp setup|play --install <folder> ...".into()),
+    });
+    std::process::exit(done.unwrap_or_else(|e| {
+        println!("{e}");
+        1
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options() {
+        let read = |a: &[&str]| Args::read(a.iter().map(OsString::from));
+        let a = read(&["--install", "C:\\My Games", "--game=D:\\a=b.nsp", "--dlc="]).unwrap();
+        assert_eq!(a.path("install"), Some(Path::new("C:\\My Games")));
+        assert_eq!(a.path("game"), Some(Path::new("D:\\a=b.nsp")));
+        assert_eq!((a.path("dlc"), a.path("keys")), (None, None));
+        assert!(read(&["--install"]).is_err() && read(&["install"]).is_err());
+    }
 }

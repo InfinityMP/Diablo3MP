@@ -26,3 +26,4 @@ deploy/private/
 # Logs, builds
 *.log
 rust/target/
+dist/
