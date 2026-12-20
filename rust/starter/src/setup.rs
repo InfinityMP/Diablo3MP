@@ -131,6 +131,11 @@ fn free_space(dir: &Path) -> Option<u64> {
     (unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free)
 }
 
+/// Where hactool finds the keys: a home folder of its own, only while it runs.
+pub fn keys_folder(data: &Path) -> PathBuf {
+    data.join("extracted").join(".setup").join("home")
+}
+
 /// The game's data folder, and what the steps need.
 struct Setup {
     bin: PathBuf,
@@ -142,9 +147,8 @@ impl Setup {
         self.data.join("extracted").join(what)
     }
 
-    /// Where hactool finds the keys: a home folder of its own, only while it runs.
     fn home(&self) -> PathBuf {
-        self.unpacked(".setup").join("home")
+        keys_folder(&self.data)
     }
 
     fn right_version(&self) -> bool {

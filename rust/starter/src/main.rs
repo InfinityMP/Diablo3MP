@@ -163,6 +163,8 @@ fn play(args: &Args) -> Result<i32, Box<dyn Error>> {
     if !data.join("extracted").join("lasgame.dll").exists() {
         return Err("The game is not set up yet.".into());
     }
+    // (the player's keys, if a setup was killed while it used them)
+    let _ = std::fs::remove_dir_all(setup::keys_folder(&data));
     let program = std::env::current_exe()?;
     let dll: PathBuf = program.with_file_name("diablo3mp_mod.dll");
     let file = args.path("settings").map_or(Ok(program.with_file_name("settings.ini")), absolute)?;
