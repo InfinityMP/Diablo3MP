@@ -31,7 +31,7 @@ impl Listing {
         let file = data.join("beholder.key");
         if !file.exists() {
             let new = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(|_| "no key for the Beholder")?;
-            std::fs::write(&file, new.as_ref())?;
+            crate::write_private(&file, new.as_ref())?;
         }
         Ok(Some(Listing {
             key: Ed25519KeyPair::from_pkcs8(&std::fs::read(&file)?).map_err(|_| "beholder.key holds no key")?,

@@ -86,6 +86,16 @@ fn local(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local())
 }
 
+/// Writes a file only its owner may read, as keys are.
+pub fn write_private(file: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(file)?.write_all(data)
+}
+
 fn certificate(dir: &Path) -> Result<rustls::ServerConfig, Error> {
     let (ca, cert, key) = (dir.join("ca.pem"), dir.join("server.pem"), dir.join("server.key"));
     if !(ca.exists() && cert.exists() && key.exists()) {
@@ -102,7 +112,7 @@ fn certificate(dir: &Path) -> Result<rustls::ServerConfig, Error> {
         let own_key = rcgen::KeyPair::generate()?;
         // (the authority's key is not kept: it signs this one certificate)
         std::fs::write(&cert, p.signed_by(&own_key, &authority, &ca_key)?.pem())?;
-        std::fs::write(&key, own_key.serialize_pem())?;
+        write_private(&key, own_key.serialize_pem().as_bytes())?;
         std::fs::write(&ca, authority.pem())?;
     }
     let chain = rustls_pemfile::certs(&mut &std::fs::read(&cert)?[..]).collect::<Result<Vec<_>, _>>()?;
