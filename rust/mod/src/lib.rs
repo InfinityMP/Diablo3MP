@@ -9,6 +9,7 @@
 //!   D3MP_KEY     this device's key for it (taken out of the environment when read)
 //!   D3MP_LOG     the log file
 //!   D3MP_TRACE   (optional) also log the network calls
+//!   D3MP_RELAY   (optional) always: every other player through the server, for testing
 //! Without D3MP_SERVER, nothing is changed.
 
 #[cfg(not(all(windows, target_pointer_width = "64")))]
@@ -20,6 +21,7 @@ mod host;
 mod identity;
 mod names;
 mod network;
+mod relay;
 mod sockets;
 mod tls;
 

@@ -3,7 +3,8 @@
 //!
 //! TCP reaches only the Diablo3MP server. To the game, the server has an address that exists nowhere else (SERVER), so
 //! it cannot be mixed up with a player on the same computer; its ports are translated here too. UDP also goes to the
-//! other players, whose addresses the server and the host give the game.
+//! other players, whose addresses the server and the host give the game, or through the server when they cannot be
+//! reached (relay.rs).
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock::*;
 
 use crate::host::{self, Req, Resp};
-use crate::{config, log};
+use crate::{config, log, relay};
 
 /// The server as the game sees it: 198.51.100.1 (TEST-NET-2, never a real host).
 pub const SERVER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
@@ -60,10 +61,13 @@ pub struct Sock {
     timeout_ms: AtomicU64,
     /// How connecting ended, until the game asks.
     error: AtomicU32,
+    /// UDP: it has sent to the server, so it is kept reachable from there.
+    to_server: AtomicBool,
 }
 
 impl Drop for Sock {
     fn drop(&mut self) {
+        relay::forget(self.s);
         unsafe { closesocket(self.s) };
     }
 }
@@ -181,7 +185,7 @@ impl Sock {
                 return Err(last_error());
             }
             let sock =
-                Sock { s, tcp, nonblocking: nonblocking.into(), timeout_ms: 0.into(), error: 0.into() };
+                Sock { s, tcp, nonblocking: nonblocking.into(), timeout_ms: 0.into(), error: 0.into(), to_server: false.into() };
             ioctlsocket(s, FIONBIO, &mut 1); // (waits are done here, so that they end with the game)
             if !tcp {
                 // Without this, a player who cannot be reached makes the next receive fail.
@@ -254,18 +258,32 @@ impl Sock {
     }
 
     fn send(&self, b: &[u8], to: Option<SocketAddrV4>, flags: u32) -> Result<i32, i32> {
+        let mut wrapped = None;
         let to = match to {
-            Some(a) if !self.tcp => Some(native(outward(a, false).ok_or(E_NETUNREACH)?)),
+            Some(a) if !self.tcp => {
+                let real = outward(a, false).ok_or(E_NETUNREACH)?;
+                let server = SocketAddrV4::new(config().server, REAL_LOBBY);
+                if real == server {
+                    self.to_server.store(true, Relaxed);
+                    Some(native(real))
+                } else if relay::through_server(self.s, real) {
+                    wrapped = Some(relay::wrap(real, b));
+                    Some(native(server))
+                } else {
+                    Some(native(real))
+                }
+            }
             _ => None,
         };
+        let packet = wrapped.as_deref().unwrap_or(b);
         loop {
-            let len = b.len().min(1 << 30) as i32;
+            let len = packet.len().min(1 << 30) as i32;
             let n = match &to {
-                Some(a) => unsafe { sendto(self.s, b.as_ptr(), len, 0, a as *const _ as _, SIZE) },
-                None => unsafe { send(self.s, b.as_ptr(), len, 0) },
+                Some(a) => unsafe { sendto(self.s, packet.as_ptr(), len, 0, a as *const _ as _, SIZE) },
+                None => unsafe { send(self.s, packet.as_ptr(), len, 0) },
             };
             if n >= 0 {
-                return Ok(n);
+                return Ok(if wrapped.is_some() { b.len().min(1 << 30) as i32 } else { n });
             }
             let e = last_error();
             if e != E_AGAIN || self.nonblocking.load(Relaxed) || flags & MSG_DONTWAIT != 0 || !self.wait(OUT, None) {
@@ -275,6 +293,31 @@ impl Sock {
     }
 
     fn recv(&self, b: &mut [u8], flags: u32) -> Result<(i32, SocketAddrV4), i32> {
+        if self.tcp {
+            return self.recv_raw(b, flags);
+        }
+        // (room for the relay's header in front of a full packet)
+        let mut room = vec![0u8; b.len().min(1 << 16) + relay::HEAD];
+        let (n, from) = self.recv_raw(&mut room, flags)?;
+        let got = &room[..n as usize];
+        let (packet, from) = match relay::unwrap(got).filter(|_| from == SocketAddrV4::new(SERVER, GAME_LOBBY)) {
+            Some(player) => {
+                relay::heard(self.s, player, true);
+                (&got[relay::HEAD..], player)
+            }
+            None => {
+                if from.ip() != &SERVER {
+                    relay::heard(self.s, from, false);
+                }
+                (got, from)
+            }
+        };
+        let n = packet.len().min(b.len());
+        b[..n].copy_from_slice(&packet[..n]);
+        Ok((n as i32, from))
+    }
+
+    fn recv_raw(&self, b: &mut [u8], flags: u32) -> Result<(i32, SocketAddrV4), i32> {
         let end = self.limit().map(|d| Instant::now() + d);
         loop {
             let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
@@ -468,6 +511,10 @@ fn open(domain: u32, kind: u32) -> Result<i32, i32> {
         _ => return Err(E_PROTOTYPE),
     };
     let s = Arc::new(Sock::new(tcp, kind & NONBLOCK != 0)?);
+    if !tcp {
+        static KEEP: Once = Once::new();
+        KEEP.call_once(|| _ = std::thread::spawn(keep_alive));
+    }
     let mut t = TABLE.lock().unwrap();
     let i = t.iter().position(Option::is_none).ok_or(E_MFILE)?;
     t[i] = Some(s);
@@ -583,6 +630,19 @@ pub fn bsd(req: &Req, resp: &mut Resp) {
     }
     resp.put(0, &n.to_le_bytes());
     resp.put(4, &e.to_le_bytes());
+}
+
+/// Every 15 seconds, from each UDP socket that has talked to the server: a packet that keeps the way back open.
+fn keep_alive() {
+    let packet = relay::keep_alive();
+    while !host::stopping() {
+        std::thread::sleep(Duration::from_secs(15));
+        let server = native(SocketAddrV4::new(config().server, REAL_LOBBY));
+        let socks: Vec<Arc<Sock>> = TABLE.lock().unwrap().iter().flatten().filter(|s| s.to_server.load(Relaxed)).cloned().collect();
+        for s in socks {
+            unsafe { sendto(s.s, packet.as_ptr(), packet.len() as i32, 0, &server as *const _ as _, SIZE) };
+        }
+    }
 }
 
 /// D3MP_TRACE: the first few hundred socket and TLS calls go to the log.
