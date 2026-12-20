@@ -202,6 +202,10 @@ impl Original {
     pub fn named(name: &CStr) -> Self {
         Original(unsafe { (runtime().service_lookup)(name.as_ptr()) })
     }
+    /// An object that a service of the runtime returned.
+    pub fn object(s: *mut Service) -> Self {
+        Original(s)
+    }
     pub fn answer(&self, req: &Req, resp: &mut Resp) {
         unsafe { ((*self.0).handler)(self.0, req as *const Req as *mut Req, resp) }
     }

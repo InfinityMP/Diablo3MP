@@ -20,7 +20,7 @@ use crate::{config, log};
 pub const SERVER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 const GAME_AUTH: u16 = 443;
 const GAME_LOBBY: u16 = 3074;
-const REAL_AUTH: u16 = 8460;
+pub const REAL_AUTH: u16 = 8460;
 const REAL_LOBBY: u16 = 8461;
 
 // Error numbers as the game knows them: Linux's, though its socket options are FreeBSD's.

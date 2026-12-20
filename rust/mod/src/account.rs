@@ -16,13 +16,42 @@ pub fn service() -> Serve {
     let own = Original::named(c"acc:u0");
     Box::new(move |req, resp| {
         own.answer(req, resp);
+        // (a user id's last byte is 1 for player 1, 2 for player 2 ...)
+        let player = req.data().get(15).map_or(0, |n| n.saturating_sub(1)) as u64;
+        if req.cmd == 5 && resp.result == 0 && resp.nobjects == 1 {
+            // GetProfile: the runtime names players after the computer's user
+            let profile = Original::object(resp.objects[0]);
+            resp.objects[0] = host::service(
+                c"IProfile",
+                Box::new(move |req, resp| {
+                    profile.answer(req, resp);
+                    if matches!(req.cmd, 0 | 1) && resp.result == 0 {
+                        resp.put(0x18, &nickname(player));
+                    }
+                }),
+            );
+        }
         if req.cmd == 101 && resp.result == 0 {
-            // GetBaasAccountManagerForApplication(user id; its last byte is 1 for player 1, 2 for player 2 ...)
-            let player = req.data().get(15).map_or(0, |n| n.saturating_sub(1)) as u64;
+            // GetBaasAccountManagerForApplication
             (resp.objects, resp.nobjects) = ([std::ptr::null_mut(); 8], 0);
             resp.object(host::service(c"IManagerForApplication", Box::new(move |q, r| manager(player, q, r))));
         }
     })
+}
+
+/// The name in a profile: 32 bytes, the last one zero.
+fn nickname(player: u64) -> [u8; 32] {
+    let mut name = config().name.clone();
+    if player > 0 {
+        name += &format!(" {}", player + 1);
+    }
+    let mut n = name.len().min(31);
+    while !name.is_char_boundary(n) {
+        n -= 1;
+    }
+    let mut out = [0; 32];
+    out[..n].copy_from_slice(&name.as_bytes()[..n]);
+    out
 }
 
 fn manager(player: u64, req: &Req, resp: &mut Resp) {
@@ -54,7 +83,7 @@ fn done(req: &Req, resp: &mut Resp) {
 }
 
 /// Unsigned: a server on a local network takes it at its word. Infinity's ticket goes in here later.
-fn token(id: u64) -> String {
+pub fn token(id: u64) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let name: String = config().name.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\\')).take(16).collect();
     let claims = format!(

@@ -57,8 +57,8 @@ fn certificate(dir: &Path) -> Result<rustls::ServerConfig, Error> {
         .with_single_cert(chain, key)?)
 }
 
-/// One HTTP request: its method, path and body.
-async fn request(s: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) -> Result<(String, Vec<u8>), Error> {
+/// One HTTP request: its method and path, its bearer token, and its body.
+async fn request(s: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) -> Result<(String, String, Vec<u8>), Error> {
     let mut buf = Vec::new();
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -86,13 +86,16 @@ async fn request(s: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) -> Result<
         }
     }
     body.truncate(length);
-    Ok((head.split_whitespace().take(2).collect::<Vec<_>>().join(" "), body))
+    let token = header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("").to_string();
+    Ok((head.split_whitespace().take(2).collect::<Vec<_>>().join(" "), token, body))
 }
 
 async fn sign_in(stream: TcpStream, tls: TlsAcceptor, lobby: &Lobby) -> Result<(), Error> {
     let mut s = tls.accept(stream).await?;
-    let (what, body) = request(&mut s).await?;
-    let reply = if what != "POST /auth/" {
+    let (what, token, body) = request(&mut s).await?;
+    let reply = if what == "GET /friends" {
+        auth::unproven(&token).map(|p| lobby.friends(p.id)).ok_or("403 Forbidden")
+    } else if what != "POST /auth/" {
         log!("sign-in: {what:?} not served");
         Err("404 Not Found")
     } else {

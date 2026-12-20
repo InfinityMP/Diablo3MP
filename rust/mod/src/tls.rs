@@ -13,7 +13,7 @@ use crate::host::{self, Req, Resp};
 use crate::sockets::{self, Sock};
 use crate::{config, log};
 
-const NAME: &str = "diablo3mp.local";
+pub const NAME: &str = "diablo3mp.local";
 const LIMIT: Duration = Duration::from_secs(15);
 
 const fn result(description: u32) -> u32 {
@@ -24,6 +24,22 @@ const WOULD_BLOCK: u32 = result(204);
 const TIMEOUT: u32 = result(205);
 const NOT_TRUSTED: u32 = result(301);
 const FAILED: u32 = result(999);
+
+/// Trusts the server's certificate authority, and no other.
+pub fn connector() -> Result<TlsConnector, String> {
+    std::fs::read(&config().ca)
+        .map_err(|e| e.to_string())
+        .and_then(|pem| Certificate::from_pem(&pem).map_err(|e| e.to_string()))
+        .and_then(|ca| {
+            TlsConnector::builder()
+                .min_protocol_version(Some(Protocol::Tlsv12))
+                .disable_built_in_roots(true)
+                .add_root_certificate(ca)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("the certificate authority cannot be used: {e}"))
+}
 
 /// The game's socket. It waits only when it is told to.
 #[derive(Debug)]
@@ -78,21 +94,10 @@ struct Connection {
 impl Connection {
     fn handshake(&mut self) -> Result<(), u32> {
         let sock = self.sock.clone().ok_or(NO_SOCKET)?;
-        let connector = std::fs::read(&config().ca)
-            .map_err(|e| e.to_string())
-            .and_then(|pem| Certificate::from_pem(&pem).map_err(|e| e.to_string()))
-            .and_then(|ca| {
-                TlsConnector::builder()
-                    .min_protocol_version(Some(Protocol::Tlsv12))
-                    .disable_built_in_roots(true)
-                    .add_root_certificate(ca)
-                    .build()
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(|e| {
-                log!("tls: the certificate authority cannot be used: {e}");
-                NOT_TRUSTED
-            })?;
+        let connector = connector().map_err(|e| {
+            log!("tls: {e}");
+            NOT_TRUSTED
+        })?;
         self.waits.store(true, Relaxed);
         match connector.connect(NAME, Wire { sock, waits: self.waits.clone() }) {
             Ok(s) => {

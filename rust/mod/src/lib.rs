@@ -13,6 +13,7 @@
 compile_error!("Diablo3MP runs in the Windows x64 build of Diablo III Recomp");
 
 mod account;
+mod friends;
 mod host;
 mod names;
 mod network;
@@ -73,6 +74,7 @@ fn find(name: &[u8]) -> Option<*mut host::Service> {
     Some(match name {
         b"acc:u0" => host::service(c"acc:u0", account::service()),
         b"bsd:u" | b"bsd:s" => host::service(c"bsd:u", Box::new(sockets::bsd)),
+        b"friend:u" | b"friend:a" | b"friend:v" => host::service(c"friend:u", Box::new(friends::root)),
         b"nifm:u" | b"nifm:a" | b"nifm:s" => host::service(c"nifm:u", Box::new(network::root)),
         b"nsd:u" | b"nsd:a" => host::service(c"nsd:u", Box::new(names::environment)),
         b"sfdnsres" => host::service(c"sfdnsres", Box::new(names::resolver)),

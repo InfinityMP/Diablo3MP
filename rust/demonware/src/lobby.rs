@@ -1,6 +1,6 @@
 //! The lobby: one encrypted TCP connection per player, and the remote tasks the game calls over it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,8 @@ struct Presence {
 #[derive(Default)]
 struct State {
     online: HashMap<u64, Online>,
+    /// Every player who has been here since the server started.
+    known: BTreeMap<u64, String>,
     games: Games,
     /// (player, context): kept while the server runs.
     user_data: HashMap<(u64, String), Vec<u8>>,
@@ -73,6 +75,16 @@ impl Lobby {
         self.state.lock().unwrap().online.values().any(|o| o.ip == ip)
     }
 
+    /// A player's friends, one per line: id in hex, 1 online or 0 not, name. On a local network everybody is
+    /// everybody's friend; with Infinity accounts, the list comes from there.
+    pub fn friends(&self, id: u64) -> String {
+        let s = self.state.lock().unwrap();
+        // (online once their presence is here: until then the game would ask for it without a pause)
+        let online = |id| s.presence.contains_key(&id);
+        let others = s.known.iter().filter(|(k, _)| **k != id);
+        others.map(|(k, name)| format!("{k:016x} {} {name}\n", online(*k) as u8)).collect()
+    }
+
     pub async fn serve(self: Arc<Self>, stream: TcpStream, ip: IpAddr) {
         let conn = 0xD300_0000_0000 + self.connections.fetch_add(1, Ordering::Relaxed);
         let _ = stream.set_nodelay(true);
@@ -86,7 +98,11 @@ impl Lobby {
         log!("lobby: {name} connected");
 
         let (out, queue) = mpsc::channel(256);
-        self.state.lock().unwrap().online.insert(conn, Online { player: player.clone(), ip, out: out.clone() });
+        {
+            let mut s = self.state.lock().unwrap();
+            s.online.insert(conn, Online { player: player.clone(), ip, out: out.clone() });
+            s.known.insert(player.id, name.clone());
+        }
         let writer = tokio::spawn(write_loop(wr, d.from_server.clone(), queue));
         let who = Caller { conn, id: player.id };
         let why = tokio::select! {
@@ -387,6 +403,8 @@ mod tests {
             let mut r = Reader::new(&p);
             assert_eq!((r.u64().is_some(), r.u32(), r.u8(), r.u32(), r.u32()), (true, Some(0), Some(6), Some(1), Some(1)));
             assert!(r.u32().unwrap() > 1_700_000_000);
+            assert_eq!(lobby.friends(5), "");
+            assert_eq!(lobby.friends(6), "0000000000000005 0 Deckard\n");
         }
     }
 }
