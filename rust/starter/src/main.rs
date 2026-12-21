@@ -24,6 +24,7 @@ mod setup;
 
 use std::error::Error;
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{absolute, Path};
 use std::process::{Command, Stdio};
@@ -33,6 +34,8 @@ use std::time::Duration;
 const MOD_FAILED: i32 = 86;
 /// This program's: setup is needed before play.
 const SET_UP_FIRST: i32 = 75;
+/// The game's, by D3_RESTART_EXIT: the player chose "Restart Now" in its settings.
+const RESTART: i32 = 87;
 
 /// What the settings file says about playing online. The launcher writes it before each start: "key = value" lines.
 struct Settings(String);
@@ -94,7 +97,10 @@ fn online(file: &Path) -> Result<Vec<(&'static str, OsString)>, Box<dyn Error>> 
     if !ca.exists() {
         return Err("the server's ca.pem is missing".into());
     }
-    TcpStream::connect_timeout(&(address, 8460).into(), Duration::from_secs(4)).map_err(|e| format!("the server does not answer: {e}"))?;
+    // (more than once: on some networks one connection stays without an answer while the next gets through at once)
+    let mut tries = [1, 1, 2, 3, 3].into_iter().map(|s| TcpStream::connect_timeout(&(address, 8460).into(), Duration::from_secs(s)));
+    let answer = tries.find(|r| !matches!(r, Err(e) if e.kind() == ErrorKind::TimedOut)).ok_or("the server does not answer")?;
+    answer.map_err(|e| format!("the server does not answer: {e}"))?;
     Ok(vec![
         ("D3MP_SERVER", address.to_string().into()),
         ("D3MP_ENDPOINT", endpoint.into()),
@@ -138,22 +144,29 @@ fn play(args: &Args) -> Result<i32, Box<dyn Error>> {
     }
     let log = std::fs::File::create(save.join("game.log"))?;
     let mut game = Command::new(game);
+    // (the gamertag also offline: the game would show this computer's user name)
+    if let Some(name) = std::fs::read_to_string(&file).ok().and_then(|t| Settings(t).get("pin_name").map(str::to_string)) {
+        game.env("D3_PLAYER_NAME", name);
+    }
     game.current_dir(&data)
         .env("LARECOMP_SAVE_DIR", &save)
         .env("LARECOMP_NO_LAUNCHER", "1")
+        .env("D3_RESTART_EXIT", RESTART.to_string())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
     if let Some(online) = online {
         game.env("D3_MOD", &module).env("D3MP_LOG", save.join("diablo3mp.log")).envs(online);
     }
-    let mut child = game.spawn()?;
-    println!("playing {}", child.id());
-    let code = child.wait()?.code().unwrap_or(1);
-    if code == MOD_FAILED {
-        return Err("The mod did not load: see game.log in the save folder.".into());
+    loop {
+        let mut child = game.spawn()?;
+        println!("playing {}", child.id());
+        match child.wait()?.code().unwrap_or(1) {
+            RESTART => println!("The game starts again."),
+            MOD_FAILED => return Err("The mod did not load: see game.log in the save folder.".into()),
+            code => return Ok(code),
+        }
     }
-    Ok(code)
 }
 
 fn main() {

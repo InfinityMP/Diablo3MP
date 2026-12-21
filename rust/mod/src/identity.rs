@@ -38,7 +38,10 @@ fn post(http: &ureq::Agent, path: &str, bearer: Option<&str>, body: Value) -> Re
     if let Some(t) = bearer {
         r = r.set("Authorization", &format!("Bearer {t}"));
     }
-    match r.send_json(body) {
+    // (nothing was sent when connecting failed, so it can be tried again: see sockets.rs, FRESH)
+    let mut tries = (0..6).map(|_| r.clone().send_json(body.clone()));
+    let failed = |r: &Result<_, ureq::Error>| matches!(r, Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed);
+    match tries.find(|r| !failed(r)).ok_or_else(|| format!("{path}: no connection"))? {
         Ok(a) => a.into_json().map_err(|e| e.to_string()),
         // (the provider's own word for it, such as PIN_WRONG or BANNED)
         Err(ureq::Error::Status(status, a)) => {
@@ -62,7 +65,7 @@ fn sign_in() -> Result<Account, String> {
         return Err("nobody is signed in to Infinity".into());
     }
     let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
-    let http = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout(Duration::from_secs(10)).build();
+    let http = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout_connect(Duration::from_millis(1500)).timeout(Duration::from_secs(10)).build();
     let presence = post(&http, "presence", None, json!({"name": c.gamertag, "pin": c.key}))?;
     let presence = presence["token"].as_str().ok_or("presence: no token")?;
     let answer = post(&http, "tokens", Some(presence), json!({"aud": c.endpoint}));

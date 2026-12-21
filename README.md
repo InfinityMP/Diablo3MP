@@ -6,7 +6,7 @@ https://discord.gg/ZQqmRuD4MJ
 
 > **In development.** Signing in with an Infinity account, friends, invites, the season files, and hosting and joining
 > public games work between two copies on one computer. Two computers, and players meeting across the internet, are not
-> tested yet. The Linux version is new, and has not run on a Steam Deck yet.
+> tested yet. The Linux version is new; it runs on a Steam Deck.
 
 ## What is here
 

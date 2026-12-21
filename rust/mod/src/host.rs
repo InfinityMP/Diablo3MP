@@ -158,7 +158,7 @@ fn runtime() -> &'static Api {
 
 /// The game is being stopped: waits must end.
 pub fn stopping() -> bool {
-    unsafe { runtime().stopping.read_volatile() != 0 }
+    RUNTIME.get().is_some_and(|r| unsafe { r.stopping.read_volatile() != 0 }) // (none: in the tests)
 }
 
 fn happened() -> u32 {

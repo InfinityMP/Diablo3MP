@@ -28,12 +28,29 @@ const O_NONBLOCK: u32 = 0x800;
 const MSG_PEEK_: u32 = 2;
 const MSG_DONTWAIT: u32 = 0x80;
 
+/// When connecting, how long after its start (ms) a fresh connection is tried beside the ones that have no answer yet.
+/// On some networks one connection stays without an answer for half a minute while the next gets through at once.
+const FRESH: [u64; 10] = [500, 1000, 1700, 2500, 4000, 6000, 9000, 13000, 18000, 24000];
+
 const FIRST: usize = 3;
 const MAX: usize = 64;
 
+/// A TCP connection being made: the first to get through becomes the game's.
+#[derive(Debug)]
+struct Attempts {
+    since: Instant,
+    to: SocketAddrV4,
+    /// Those still without an answer, but for the socket's own.
+    fresh: Vec<os::Raw>,
+    /// Whether the socket's own is still without an answer.
+    own: bool,
+    tried: usize,
+}
+
 #[derive(Debug)]
 pub struct Sock {
-    s: os::Raw,
+    /// (another one once a fresh connection got through first; never changes after that)
+    s: Mutex<os::Raw>,
     tcp: bool,
     nonblocking: AtomicBool,
     timeout_ms: AtomicU64,
@@ -41,12 +58,22 @@ pub struct Sock {
     error: AtomicU32,
     /// UDP: it has sent to the server, so it is kept reachable from there.
     to_server: AtomicBool,
+    /// The game's options, for a fresh connection.
+    options: Mutex<Vec<(u32, u32, [u8; 4])>>,
+    /// TCP: until it is connected, or cannot be.
+    connecting: Mutex<Option<Attempts>>,
+    /// TCP: it could not be connected.
+    failed: AtomicBool,
 }
 
 impl Drop for Sock {
     fn drop(&mut self) {
+        if let Some(a) = self.connecting.lock().unwrap().take() {
+            log!("socket: given up after {:.3} s of connecting", a.since.elapsed().as_secs_f64());
+            a.fresh.into_iter().for_each(os::close);
+        }
         relay::forget(self.id());
-        os::close(self.s);
+        os::close(self.raw());
     }
 }
 
@@ -102,12 +129,26 @@ fn write_address(out: &mut [u8], a: SocketAddrV4) -> u32 {
 impl Sock {
     fn new(tcp: bool, nonblocking: bool) -> Result<Sock, i32> {
         let s = os::open(tcp)?; // (it never waits itself: waits are done here, so that they end with the game)
-        Ok(Sock { s, tcp, nonblocking: nonblocking.into(), timeout_ms: 0.into(), error: 0.into(), to_server: false.into() })
+        Ok(Sock {
+            s: s.into(),
+            tcp,
+            nonblocking: nonblocking.into(),
+            timeout_ms: 0.into(),
+            error: 0.into(),
+            to_server: false.into(),
+            options: Mutex::default(),
+            connecting: Mutex::new(None),
+            failed: false.into(),
+        })
+    }
+
+    fn raw(&self) -> os::Raw {
+        *self.s.lock().unwrap()
     }
 
     /// For the relay: which socket this is.
     fn id(&self) -> usize {
-        self.s as usize
+        self.raw() as usize
     }
 
     /// Waits for events (IN, OUT). False: not in time, or the game is stopping.
@@ -133,10 +174,10 @@ impl Sock {
 
     /// For TLS: what there is now.
     pub fn read_now(&self, b: &mut [u8]) -> io::Result<usize> {
-        os::read(self.s, b)
+        os::read(self.raw(), b)
     }
     pub fn write_now(&self, b: &[u8]) -> io::Result<usize> {
-        os::write(self.s, b)
+        os::write(self.raw(), b)
     }
 
     fn connect(&self, to: SocketAddrV4) -> Result<(), i32> {
@@ -144,11 +185,21 @@ impl Sock {
             log!("socket: connecting to {to} refused");
             E_NETUNREACH
         })?;
-        match os::connect(self.s, real) {
+        let mut connecting = self.connecting.lock().unwrap();
+        if connecting.is_some() {
+            return Err(E_ALREADY);
+        }
+        self.failed.store(false, Relaxed);
+        let begun = os::connect(self.raw(), real);
+        if self.tcp && matches!(begun, Err(E_AGAIN | E_INPROGRESS)) {
+            *connecting = Some(Attempts { since: Instant::now(), to: real, fresh: Vec::new(), own: true, tried: 0 });
+        }
+        drop(connecting);
+        match begun {
             Ok(()) => Ok(()),
             Err(E_AGAIN | E_INPROGRESS) if self.nonblocking.load(Relaxed) => Err(E_INPROGRESS),
             Err(E_AGAIN | E_INPROGRESS) => {
-                if !self.wait(OUT, Some(Duration::from_secs(15))) {
+                if !self.wait(OUT, Some(Duration::from_secs(30))) {
                     return Err(E_TIMEDOUT);
                 }
                 match self.take_error() {
@@ -160,9 +211,67 @@ impl Sock {
         }
     }
 
+    /// Goes on with connecting. True: still without an answer.
+    fn still_connecting(&self) -> bool {
+        let mut connecting = self.connecting.lock().unwrap();
+        let Some(a) = connecting.as_mut() else { return false };
+        let own = self.raw();
+        let open: Vec<_> = a.own.then_some(own).into_iter().chain(a.fresh.iter().copied()).collect();
+        let events = os::poll(&open.iter().map(|s| (*s, OUT)).collect::<Vec<_>>(), 0);
+        for (s, _) in open.into_iter().zip(events).filter(|(_, found)| found & (OUT | ERR | HUP) != 0) {
+            let error = os::take_error(s);
+            if error == 0 && os::name(s, true).is_ok() {
+                let after = a.since.elapsed().as_secs_f64();
+                match a.tried {
+                    0 => log!("socket: connected after {after:.3} s"),
+                    n => log!("socket: connected after {after:.3} s, tried {} times", n + 1),
+                }
+                a.fresh.iter().filter(|f| **f != s).for_each(|f| os::close(*f));
+                if s != own {
+                    *self.s.lock().unwrap() = s;
+                    os::close(own);
+                }
+                *connecting = None;
+                return false;
+            }
+            self.error.store(if error == 0 { E_CONNREFUSED } else { error } as u32, Relaxed);
+            if s == own {
+                a.own = false; // (closed with the socket, or when another gets through)
+            } else {
+                a.fresh.retain(|f| *f != s);
+                os::close(s);
+            }
+        }
+        if !a.own && a.fresh.is_empty() {
+            log!("socket: not connected after {:.3} s: error {}", a.since.elapsed().as_secs_f64(), self.error.load(Relaxed));
+            self.failed.store(true, Relaxed);
+            *connecting = None;
+            return false;
+        }
+        if FRESH.get(a.tried).is_some_and(|ms| a.since.elapsed() >= Duration::from_millis(*ms)) {
+            a.tried += 1;
+            if let Ok(s) = os::open(true) {
+                for (level, option, v) in self.options.lock().unwrap().iter() {
+                    os::set_option(s, *level, *option, v);
+                }
+                match os::connect(s, a.to) {
+                    Ok(()) | Err(E_AGAIN | E_INPROGRESS) => a.fresh.push(s),
+                    Err(_) => os::close(s),
+                }
+            }
+        }
+        true
+    }
+
     fn take_error(&self) -> i32 {
+        if self.still_connecting() {
+            return 0;
+        }
         let kept = self.error.swap(0, Relaxed) as i32;
-        match os::take_error(self.s) {
+        if self.tcp && !self.failed.load(Relaxed) {
+            return os::take_error(self.raw()); // (kept: of an attempt that another one made up for)
+        }
+        match os::take_error(self.raw()) {
             0 => kept,
             e => e,
         }
@@ -190,7 +299,11 @@ impl Sock {
         };
         let packet = wrapped.as_deref().unwrap_or(b);
         loop {
-            let e = match os::send(self.s, packet, to) {
+            let e = match self.tcp && self.still_connecting() {
+                true => Err(E_AGAIN),
+                false => os::send(self.raw(), packet, to),
+            };
+            let e = match e {
                 Ok(n) => return Ok(if wrapped.is_some() { b.len().min(1 << 30) as i32 } else { n }),
                 Err(e) => e,
             };
@@ -238,7 +351,7 @@ impl Sock {
     fn recv_raw(&self, b: &mut [u8], flags: u32) -> Result<(i32, SocketAddrV4), i32> {
         let end = self.limit().map(|d| Instant::now() + d);
         loop {
-            match os::receive(self.s, b, flags & MSG_PEEK_ != 0) {
+            match os::receive(self.raw(), b, flags & MSG_PEEK_ != 0) {
                 Ok((n, from)) => return Ok((n, inward(from))),
                 Err(E_AGAIN) => {
                     let left = end.map(|e| e.saturating_duration_since(Instant::now()));
@@ -253,18 +366,18 @@ impl Sock {
 
     fn bind(&self, mut a: SocketAddrV4) -> Result<SocketAddrV4, i32> {
         a.set_ip(Ipv4Addr::UNSPECIFIED);
-        if let Err(e) = os::bind(self.s, a) {
+        if let Err(e) = os::bind(self.raw(), a) {
             // Another copy of the game on this computer has the port: any other will do, the server tells the players.
             if self.tcp {
                 return Err(e);
             }
-            os::bind(self.s, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
+            os::bind(self.raw(), SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
         }
         self.name(false)
     }
 
     fn name(&self, peer: bool) -> Result<SocketAddrV4, i32> {
-        let a = os::name(self.s, peer)?;
+        let a = os::name(self.raw(), peer)?;
         Ok(match (peer, a.port()) {
             (true, REAL_AUTH) if self.tcp => SocketAddrV4::new(SERVER, GAME_AUTH),
             (true, REAL_LOBBY) => SocketAddrV4::new(SERVER, GAME_LOBBY),
@@ -280,7 +393,12 @@ impl Sock {
             }
             _ => {
                 if let Some(v) = v.first_chunk() {
-                    os::set_option(self.s, level, option, v);
+                    if self.tcp {
+                        let mut kept = self.options.lock().unwrap();
+                        kept.retain(|o| (o.0, o.1) != (level, option));
+                        kept.push((level, option, *v));
+                    }
+                    os::set_option(*self.s.lock().unwrap(), level, option, v);
                 }
             }
         }
@@ -293,17 +411,29 @@ fn poll(list: &mut [(Option<&Sock>, i16, i16)], ms: i32) -> usize {
         std::thread::sleep(Duration::from_millis(ms.max(0) as u64)); // (Windows does not wait on an empty list)
         return 0;
     }
-    let known: Vec<_> = list.iter().filter_map(|(s, events, _)| s.map(|s| (s.s, *events))).collect();
+    let connecting: Vec<bool> = list.iter().map(|(s, ..)| s.is_some_and(Sock::still_connecting)).collect();
+    let failed = |s: &Option<&Sock>| s.is_some_and(|s| s.failed.load(Relaxed));
+    let known: Vec<_> =
+        list.iter().zip(&connecting).filter(|(_, c)| !**c).filter_map(|((s, events, _), _)| s.map(|s| (s.raw(), *events))).collect();
+    // (an unknown or failed one answers at once; one that is connecting has to be looked at again soon)
+    let at_once = list.iter().any(|(s, ..)| s.is_none() || failed(s));
+    let ms = if at_once { 0 } else if connecting.contains(&true) { ms.min(5) } else { ms };
     let mut results = Vec::new().into_iter();
     if !known.is_empty() {
-        results = os::poll(&known, if known.len() < list.len() { 0 } else { ms }).into_iter(); // (an unknown one answers at once)
+        results = os::poll(&known, ms).into_iter();
+    } else if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms as u64));
     }
-    for (s, events, found) in list.iter_mut() {
+    for ((s, events, found), connecting) in list.iter_mut().zip(connecting) {
         if s.is_none() {
             *found = NVAL;
             continue;
         }
-        let r = results.next().unwrap_or(0);
+        if connecting {
+            *found = 0;
+            continue;
+        }
+        let r = results.next().unwrap_or(0) | if failed(s) { OUT | ERR | HUP } else { 0 };
         let read = *events & (IN | RDNORM);
         *found = r & (OUT | ERR | HUP | NVAL) | if r & (IN | RDNORM | HUP) != 0 { read } else { 0 };
     }
@@ -468,7 +598,7 @@ pub fn bsd(req: &Req, resp: &mut Resp) {
                     s.nonblocking.store(b.iter().take(4).any(|v| *v != 0), Relaxed);
                 }
                 0x4004_667f => {
-                    let n = os::waiting_bytes(s.s);
+                    let n = os::waiting_bytes(s.raw());
                     if let Some(out) = req.output(0).get_mut(..4) {
                         out.copy_from_slice(&n.to_le_bytes());
                     }
@@ -491,7 +621,7 @@ pub fn bsd(req: &Req, resp: &mut Resp) {
             0
         }),
         22 => sock().map(|s| {
-            os::shut_down(s.s, req.u32(4));
+            os::shut_down(s.raw(), req.u32(4));
             0
         }),
         23 => Ok(0),
@@ -520,7 +650,7 @@ fn keep_alive() {
         let server = SocketAddrV4::new(config().server, REAL_LOBBY);
         let socks: Vec<Arc<Sock>> = TABLE.lock().unwrap().iter().flatten().filter(|s| s.to_server.load(Relaxed)).cloned().collect();
         for s in socks {
-            let _ = os::send(s.s, &packet, Some(server));
+            let _ = os::send(s.raw(), &packet, Some(server));
         }
     }
 }
@@ -530,4 +660,69 @@ pub fn trace() -> bool {
     static LEFT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
     let left = LEFT.get_or_init(|| AtomicU32::new(if std::env::var_os("D3MP_TRACE").is_some() { 600 } else { 0 }));
     left.load(Relaxed) > 0 && left.fetch_sub(1, Relaxed) > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener};
+
+    fn begin(own_to: SocketAddrV4, fresh_to: SocketAddrV4) -> Sock {
+        let none = String::new;
+        let server = Ipv4Addr::new(203, 0, 113, 1);
+        crate::CONFIG.get_or_init(|| crate::Config { server, ca: none(), endpoint: none(), identity: none(), gamertag: none(), key: none() });
+        let s = Sock::new(true, true).unwrap();
+        s.set_option(6, 1, &1u32.to_le_bytes());
+        let _ = os::connect(s.raw(), own_to);
+        *s.connecting.lock().unwrap() = Some(Attempts { since: Instant::now(), to: fresh_to, fresh: Vec::new(), own: true, tried: 0 });
+        s
+    }
+
+    fn listener() -> (TcpListener, SocketAddrV4) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(a) = l.local_addr().unwrap() else { panic!() };
+        (l, a)
+    }
+
+    fn talks(s: &Sock, l: &TcpListener, a: SocketAddrV4) {
+        assert_eq!((s.take_error(), s.name(true)), (0, Ok(a)));
+        let port = s.name(false).unwrap().port();
+        // (the one the game has, among those the server got)
+        let theirs = std::iter::repeat_with(|| l.accept().unwrap()).find(|(_, from)| from.port() == port).unwrap().0;
+        io::Write::write_all(&mut &theirs, b"hello").unwrap();
+        assert!(s.wait(IN, Some(Duration::from_secs(5))));
+        let mut b = [0; 16];
+        assert_eq!(s.recv(&mut b, 0).unwrap().0, 5);
+        assert_eq!(s.send(b"answer", None, 0), Ok(6));
+    }
+
+    #[test]
+    fn connects() {
+        let (l, a) = listener();
+        let s = begin(a, a);
+        assert!(s.wait(OUT, Some(Duration::from_secs(5))));
+        talks(&s, &l, a);
+    }
+
+    #[test]
+    fn fresh_connection_when_no_answer() {
+        let (l, a) = listener();
+        // (192.0.2.1 is TEST-NET-1: nobody answers)
+        let s = begin(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9), a);
+        assert_eq!(s.send(b"early", None, 0), Err(E_AGAIN));
+        let begun = Instant::now();
+        assert!(s.wait(OUT, Some(Duration::from_secs(10))));
+        assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
+        talks(&s, &l, a);
+    }
+
+    #[test]
+    fn refused() {
+        let (l, a) = listener();
+        drop(l);
+        let s = begin(a, a);
+        assert!(s.wait(OUT, Some(Duration::from_secs(20))));
+        assert_eq!(s.take_error(), E_CONNREFUSED);
+        assert!(s.connecting.lock().unwrap().is_none());
+    }
 }

@@ -2,7 +2,7 @@
 //! friend:u: the player's friends, as the Diablo3MP server gives them (GET /friends). Asked again every few seconds;
 //! the game is told when something changed.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, Once};
@@ -42,7 +42,9 @@ fn ask() -> Result<Vec<Friend>, String> {
     let token = account::token(0).ok_or("not signed in")?;
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let to = SocketAddr::V4(SocketAddrV4::new(config().server, sockets::REAL_AUTH));
-    let s = TcpStream::connect_timeout(&to, EVERY).map_err(|e| text(&e))?;
+    // (more than once: see sockets.rs, FRESH)
+    let mut tries = [1, 1, 3].into_iter().map(|s| TcpStream::connect_timeout(&to, Duration::from_secs(s)));
+    let s = tries.find(|r| !matches!(r, Err(e) if e.kind() == ErrorKind::TimedOut)).ok_or("no answer")?.map_err(|e| text(&e))?;
     s.set_read_timeout(Some(EVERY)).and_then(|()| s.set_write_timeout(Some(EVERY))).map_err(|e| text(&e))?;
     let mut s = tls::connector()?.connect(tls::NAME, s).map_err(|e| text(&e))?;
     write!(s, "GET /friends HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n", tls::NAME).map_err(|e| text(&e))?;

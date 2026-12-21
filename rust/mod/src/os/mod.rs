@@ -14,6 +14,8 @@ pub mod errno {
     pub const E_AFNOSUPPORT: i32 = 97;
     pub const E_NETUNREACH: i32 = 101;
     pub const E_TIMEDOUT: i32 = 110;
+    pub const E_CONNREFUSED: i32 = 111;
+    pub const E_ALREADY: i32 = 114;
     pub const E_INPROGRESS: i32 = 115;
 
     // Poll events
