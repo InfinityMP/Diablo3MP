@@ -55,6 +55,11 @@ impl Games {
         self.0.retain(|_, g| g.conn != conn);
     }
 
+    /// How many public games are open, full ones too.
+    pub fn count(&self) -> usize {
+        self.0.values().filter(|g| g.updated.elapsed() < STALE).count()
+    }
+
     fn own(&mut self, c: Caller, r: &mut Reader) -> Option<&mut Game> {
         let id: [u8; 8] = r.blob()?.try_into().ok()?;
         self.0.get_mut(&id).filter(|g| g.conn == c.conn)
@@ -225,7 +230,9 @@ mod tests {
         games.task(host, PLAYERS, &mut Reader::new(&w.0));
         assert_eq!(find(&mut games, guest, 70, 4), 0);
 
+        assert_eq!(games.count(), 1);
         games.left(1);
+        assert_eq!(games.count(), 0);
         assert!(games.0.is_empty());
     }
 }

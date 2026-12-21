@@ -93,6 +93,11 @@ impl Lobby {
         self.state.lock().unwrap().online.values().map(|o| o.player.id & !7).collect()
     }
 
+    /// Public games open now.
+    pub fn games(&self) -> usize {
+        self.state.lock().unwrap().games.count()
+    }
+
     /// Ends an account's connections and tickets.
     pub fn expel(&self, account: u64) {
         self.tickets.revoke(account);

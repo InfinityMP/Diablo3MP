@@ -44,7 +44,7 @@ impl Listing {
     }
 
     /// The announcement and its signature.
-    fn signed(&self, players: usize, now: u64) -> (String, String) {
+    fn signed(&self, players: usize, rooms: usize, now: u64) -> (String, String) {
         let body = json!({
             "publicKey": B64.encode(self.key.public_key()),
             "issuedAt": now,
@@ -55,6 +55,8 @@ impl Listing {
             "capacity": crate::MAX_OPEN,
             "endpoint": self.endpoint,
             "identity": self.identity,
+            // (how many public games are open: only the number)
+            "meta": { "rooms": rooms },
         })
         .to_string();
         let signature = self.key.sign(format!("beholder-v2\nannounce\n{GAME}\n\n{body}").as_bytes());
@@ -67,7 +69,7 @@ impl Listing {
         let mut last = None;
         loop {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            let (body, signature) = self.signed(lobby.accounts().len(), now);
+            let (body, signature) = self.signed(lobby.accounts().len(), lobby.games(), now);
             let sent = http.post(&self.url).set("Content-Type", "application/json").set("Beholder-Signature", &signature).send_string(&body);
             let state = match sent {
                 Ok(_) => "listed".to_string(),
@@ -100,10 +102,10 @@ mod tests {
             endpoint: text("https://d3.example.net:8460"),
             identity: text("https://id.example.net"),
         };
-        let (body, signature) = l.signed(3, 1_800_000_000);
+        let (body, signature) = l.signed(3, 2, 1_800_000_000);
         let message = format!("beholder-v2\nannounce\ndiablo3mp\n\n{body}");
         let check = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public);
         check.verify(message.as_bytes(), &B64.decode(signature).unwrap()).unwrap();
-        assert!(body.contains("\"players\":3"));
+        assert!(body.contains("\"players\":3") && body.contains("\"meta\":{\"rooms\":2}"));
     }
 }
