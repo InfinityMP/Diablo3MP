@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Sets up Diablo III Recomp from the player's game files, and starts it with diablo3mp_mod.dll (next to this program)
-//! loaded. The game's own files are not changed.
+//! Sets up Diablo III Recomp from the player's game files, and starts it with the mod (diablo3mp_mod.dll, on Linux
+//! libdiablo3mp_mod.so; next to this program). The game's own files are not changed.
 //!
 //!   diablo3mp setup --install <folder> [--game <nsp> --update <nsp> --keys <prod.keys>] [--dlc <folder>]
 //!   diablo3mp play --install <folder> [--settings <file>] [--save <folder>]
@@ -13,75 +13,26 @@
 //!   pin       this device's key for it
 //!   ca        (optional) the server's certificate authority; ca.pem next to the settings file if not given
 //! Without a server, a player or an answer from the server, the game starts without the mod, for playing offline.
+//!
+//! No step opens a window: what a launcher shows comes from the lines printed here. play ends with exit code 75 when the
+//! game has to be set up (again) first, such as after an update.
 
+#![cfg_attr(windows, windows_subsystem = "windows")] // (no console window; see os::console)
+
+mod os;
 mod setup;
 
 use std::error::Error;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
-use std::path::{absolute, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::{absolute, Path};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Memory::{VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
-use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, OpenThread, ResumeThread, WaitForSingleObject, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
-};
-
-fn wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain([0]).collect()
-}
-
-/// Loads the DLL into the program before its first instruction.
-unsafe fn load_into(process: HANDLE, dll: &Path) -> Result<(), &'static str> {
-    let path = wide(dll.as_os_str());
-    let size = path.len() * 2;
-    let there = VirtualAllocEx(process, std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if there.is_null() || WriteProcessMemory(process, there, path.as_ptr() as _, size, std::ptr::null_mut()) == 0 {
-        return Err("the game's memory cannot be written");
-    }
-    let kernel = GetModuleHandleW(wide(OsStr::new("kernel32.dll")).as_ptr());
-    let load = GetProcAddress(kernel, c"LoadLibraryW".as_ptr() as _).ok_or("no LoadLibraryW")?;
-    let load = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut std::ffi::c_void) -> u32>(load);
-    let thread = CreateRemoteThread(process, std::ptr::null(), 0, Some(load), there, 0, std::ptr::null_mut());
-    if thread.is_null() {
-        return Err("the mod cannot be loaded");
-    }
-    let mut loaded = 0;
-    WaitForSingleObject(thread, 30_000);
-    GetExitCodeThread(thread, &mut loaded);
-    CloseHandle(thread);
-    if loaded == 0 || loaded == 259 {
-        return Err("the mod did not load: see diablo3mp.log in the save folder");
-    }
-    Ok(())
-}
-
-/// The suspended program's only thread so far.
-unsafe fn resume(child: &Child) -> Result<(), &'static str> {
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let list = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    let mut t: THREADENTRY32 = std::mem::zeroed();
-    t.dwSize = size_of::<THREADENTRY32>() as u32;
-    let mut more = Thread32First(list, &mut t);
-    let mut resumed = false;
-    while more != 0 {
-        if t.th32OwnerProcessID == child.id() {
-            let h = OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
-            resumed |= !h.is_null() && ResumeThread(h) != u32::MAX;
-            CloseHandle(h);
-        }
-        more = Thread32Next(list, &mut t);
-    }
-    CloseHandle(list);
-    resumed.then_some(()).ok_or("the game cannot be started")
-}
+/// The exit code of a game that could not load the mod it was given (its runtime/mod_api.h).
+const MOD_FAILED: i32 = 86;
+/// This program's: setup is needed before play.
+const SET_UP_FIRST: i32 = 75;
 
 /// What the settings file says about playing online. The launcher writes it before each start: "key = value" lines.
 struct Settings(String);
@@ -116,12 +67,10 @@ impl Args {
     fn read(mut list: impl Iterator<Item = OsString>) -> Result<Args, String> {
         let mut found = Vec::new();
         while let Some(a) = list.next() {
-            let wide: Vec<u16> = a.encode_wide().collect();
-            let end = wide.iter().position(|c| *c == b'=' as u16).unwrap_or(wide.len());
-            let name = OsString::from_wide(&wide[..end]).to_string_lossy().into_owned();
+            let (name, value) = os::split_option(&a);
             let name = name.strip_prefix("--").ok_or_else(|| format!("{name}: not an option"))?.to_string();
-            let value = match wide.get(end + 1..) {
-                Some(v) => OsString::from_wide(v),
+            let value = match value {
+                Some(v) => v,
                 None => list.next().ok_or_else(|| format!("--{name} needs a value"))?,
             };
             found.push((name, value));
@@ -160,42 +109,55 @@ fn online(file: &Path) -> Result<Vec<(&'static str, OsString)>, Box<dyn Error>> 
 fn play(args: &Args) -> Result<i32, Box<dyn Error>> {
     let install = absolute(args.path("install").ok_or("play needs --install")?)?;
     let data = install.join("data");
-    if !data.join("extracted").join("lasgame.dll").exists() {
-        return Err("The game is not set up yet.".into());
+    if !data.join("extracted").join(os::GAME_CODE).exists() {
+        println!("The game is not set up yet.");
+        return Ok(SET_UP_FIRST);
     }
     // (the player's keys, if a setup was killed while it used them)
     let _ = std::fs::remove_dir_all(setup::keys_folder(&data));
     let program = std::env::current_exe()?;
-    let dll: PathBuf = program.with_file_name("diablo3mp_mod.dll");
+    let module = program.with_file_name(os::MOD);
     let file = args.path("settings").map_or(Ok(program.with_file_name("settings.ini")), absolute)?;
     let save = args.path("save").map_or(Ok(data.join("save")), absolute)?;
     std::fs::create_dir_all(&save)?;
     let online = online(&file).inspect_err(|e| println!("playing offline: {e}")).ok();
-    if online.is_some() && !dll.exists() {
-        return Err("diablo3mp_mod.dll is not next to this program.".into());
+    if online.is_some() && !module.exists() {
+        return Err(format!("{} is not next to this program.", os::MOD).into());
+    }
+    let game = install.join("bin").join(os::GAME);
+    let ours = os::takes_mods(&game);
+    if online.is_some() && !ours {
+        return Err("This Diablo III Recomp cannot load mods: install InfinityMP's.".into());
+    }
+    // (exit code 3: something is left for its setup, such as code that an update of the game changed)
+    if ours && os::helper(&game).arg("--d3-check").current_dir(&data).env("LARECOMP_DATA_ROOT", &data).env("D3_SETUP_OUT", "0")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?.code() == Some(3)
+    {
+        println!("The game has to be set up again.");
+        return Ok(SET_UP_FIRST);
     }
     let log = std::fs::File::create(save.join("game.log"))?;
-    let mut child = Command::new(install.join("bin").join("lasrecomp.exe"))
-        .current_dir(&data)
+    let mut game = Command::new(game);
+    game.current_dir(&data)
         .env("LARECOMP_SAVE_DIR", &save)
         .env("LARECOMP_NO_LAUNCHER", "1")
-        .env("D3MP_LOG", save.join("diablo3mp.log"))
-        .envs(online.iter().flatten().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .creation_flags(CREATE_SUSPENDED)
-        .spawn()?;
-    let loaded = if online.is_some() { unsafe { load_into(child.as_raw_handle() as HANDLE, &dll) } } else { Ok(()) };
-    if let Err(e) = loaded.and_then(|()| unsafe { resume(&child) }) {
-        let _ = child.kill();
-        return Err(e.into());
+        .stderr(log);
+    if let Some(online) = online {
+        game.env("D3_MOD", &module).env("D3MP_LOG", save.join("diablo3mp.log")).envs(online);
     }
+    let mut child = game.spawn()?;
     println!("playing {}", child.id());
-    Ok(child.wait()?.code().unwrap_or(1))
+    let code = child.wait()?.code().unwrap_or(1);
+    if code == MOD_FAILED {
+        return Err("The mod did not load: see game.log in the save folder.".into());
+    }
+    Ok(code)
 }
 
 fn main() {
+    os::console();
     let mut list = std::env::args_os().skip(1);
     let what = list.next().unwrap_or_default();
     let done = Args::read(list).map_err(Into::into).and_then(|args| match what.to_str() {

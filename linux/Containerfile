@@ -1,0 +1,8 @@
+# Builds the Linux mod and starter (linux/build.sh). Ubuntu 22.04: what is built here runs on glibc 2.35 or newer.
+FROM docker.io/library/ubuntu:22.04
+ARG RUST=1.99.0
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --proto '=https' -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST"

@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The runtime this is loaded into (Diablo III Recomp 1.10.1): its message structures (runtime/ipc.h, kernel.h), the
-//! functions it exports, and its table of Switch services.
+//! The program this is loaded into, our Diablo III Recomp: its mod interface (runtime/mod_api.h) and its message
+//! structures (runtime/ipc.h, kernel.h).
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
-
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
 
 use crate::log;
 
@@ -128,32 +125,40 @@ impl Resp {
     }
 }
 
-struct Runtime {
+/// The version of the interface this mod is made for.
+const VERSION: u32 = 1;
+
+/// ModApi
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Api {
+    version: u32,
+    size: u32,
     service_new: unsafe extern "C" fn(*const c_char, Handler, *mut c_void) -> *mut Service,
     service_lookup: unsafe extern "C" fn(*const c_char) -> *mut Service,
     event_pair: unsafe extern "C" fn(*mut u32, *mut u32) -> *mut KEvent,
-    unwind: *const u8,
-    sm: Handler,
+    stopping: *const c_int,
+    set_find_service: unsafe extern "C" fn(unsafe extern "C" fn(*const c_char) -> *mut Service),
 }
-unsafe impl Send for Runtime {}
-unsafe impl Sync for Runtime {}
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
 
 #[repr(C)]
-struct KEvent {
+pub struct KEvent {
     kind: c_int,
     refs: c_int,
     signaled: bool,
 }
 
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static RUNTIME: OnceLock<Api> = OnceLock::new();
 
-fn runtime() -> &'static Runtime {
+fn runtime() -> &'static Api {
     RUNTIME.get().expect("set before any service runs")
 }
 
 /// The game is being stopped: waits must end.
 pub fn stopping() -> bool {
-    unsafe { runtime().unwind.read_volatile() != 0 }
+    unsafe { runtime().stopping.read_volatile() != 0 }
 }
 
 fn happened() -> u32 {
@@ -211,63 +216,21 @@ impl Original {
     }
 }
 
-// sm:, where the game asks for services by name: ours first, then the runtime's.
-unsafe extern "C" fn sm(s: *mut Service, req: *mut Req, resp: *mut Resp) {
-    if (*req).cmd == 1 {
-        let name = (*req).data().get(..8).map(|b| b.split(|c| *c == 0).next().unwrap_or(b)).unwrap_or(&[]);
-        if let Some(found) = crate::find(name) {
-            log!("service {}", String::from_utf8_lossy(name));
-            return (*resp).object(found);
-        }
-    }
-    (runtime().sm)(s, req, resp)
+// The game asks for a service: ours first, then the runtime's.
+unsafe extern "C" fn find(name: *const c_char) -> *mut Service {
+    let name = CStr::from_ptr(name);
+    let Some(found) = crate::find(name.to_bytes()) else { return std::ptr::null_mut() };
+    log!("service {}", name.to_string_lossy());
+    found
 }
 
-#[repr(C)]
-struct ServiceDef {
-    name: *const c_char,
-    handler: Handler,
-}
-
-/// Puts this mod's sm: into the runtime's service table. Changes nothing when the runtime isn't one it knows.
-pub unsafe fn install() -> Result<(), &'static str> {
-    let exe = GetModuleHandleW(std::ptr::null());
-    let export = |name: &CStr| GetProcAddress(exe, name.as_ptr() as *const u8).map(|f| f as *const c_void).ok_or("a function is missing");
-    let (service_new, service_lookup) = (export(c"service_new")?, export(c"service_lookup")?);
-    let (event_pair, unwind) = (export(c"kernel_create_event_pair")?, export(c"g_rt_unwind")?);
-
-    let (table, size) = section(exe as *const u8, b".svc").ok_or("no service table")?;
-    let defs = std::slice::from_raw_parts_mut(table as *mut ServiceDef, size / size_of::<ServiceDef>());
-    let base = exe as usize;
-    let def = defs
-        .iter_mut()
-        .find(|d| (d.name as usize) > base && (d.name as usize) < base + (1 << 28) && CStr::from_ptr(d.name) == c"sm:")
-        .ok_or("sm: is not in the service table")?;
-    let _ = RUNTIME.set(Runtime {
-        service_new: std::mem::transmute::<*const c_void, unsafe extern "C" fn(*const c_char, Handler, *mut c_void) -> *mut Service>(service_new),
-        service_lookup: std::mem::transmute::<*const c_void, unsafe extern "C" fn(*const c_char) -> *mut Service>(service_lookup),
-        event_pair: std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut u32, *mut u32) -> *mut KEvent>(event_pair),
-        unwind: unwind as *const u8,
-        sm: def.handler,
-    });
-    let mut old = 0;
-    let at = def as *mut ServiceDef as *const c_void;
-    if VirtualProtect(at, size_of::<ServiceDef>(), PAGE_READWRITE, &mut old) == 0 {
-        return Err("the service table cannot be written");
+/// From here on this mod answers its services. Changes nothing when the program is of another version.
+pub unsafe fn install(api: *const Api) -> Result<(), String> {
+    let (version, size) = ((*api).version, (*api).size as usize);
+    if version != VERSION || size < size_of::<Api>() {
+        return Err(format!("this Diablo III Recomp has mod interface {version}, not {VERSION}: update both"));
     }
-    def.handler = sm;
-    VirtualProtect(at, size_of::<ServiceDef>(), old, &mut old);
+    let _ = RUNTIME.set(*api);
+    (runtime().set_find_service)(find);
     Ok(())
-}
-
-/// Where a section of a loaded program is, and its size.
-unsafe fn section(base: *const u8, name: &[u8]) -> Option<(*const u8, usize)> {
-    let u32_at = |at: usize| (base.add(at) as *const u32).read_unaligned();
-    let u16_at = |at: usize| (base.add(at) as *const u16).read_unaligned();
-    let pe = u32_at(0x3c) as usize;
-    let first = pe + 24 + u16_at(pe + 20) as usize;
-    (0..u16_at(pe + 6) as usize).map(|i| first + i * 40).find_map(|h| {
-        let n = std::slice::from_raw_parts(base.add(h), 8);
-        (n.split(|c| *c == 0).next() == Some(name)).then(|| (base.add(u32_at(h + 12) as usize), u32_at(h + 8) as usize))
-    })
 }

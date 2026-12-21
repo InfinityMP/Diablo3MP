@@ -10,18 +10,11 @@
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{absolute, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-use crate::Args;
+use crate::{os, Args};
 
 const GAME: u64 = 0x0100_1B30_0B9B_E000;
 const UPDATE: u64 = 0x0100_1B30_0B9B_E800;
@@ -125,12 +118,6 @@ fn size_of_folder(dir: &Path) -> u64 {
     }).sum()
 }
 
-fn free_space(dir: &Path) -> Option<u64> {
-    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0;
-    (unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free)
-}
-
 /// Where hactool finds the keys: a home folder of its own, only while it runs.
 pub fn keys_folder(data: &Path) -> PathBuf {
     data.join("extracted").join(".setup").join("home")
@@ -157,7 +144,7 @@ impl Setup {
 
     fn hactool(&self, args: &[String], file: &Path, mut each_second: impl FnMut()) -> Result<bool> {
         let log = File::options().create(true).append(true).open(self.unpacked(".setup").join("hactool.log"))?;
-        let mut child = Command::new(self.bin.join("hactool.exe"))
+        let mut child = os::helper(&self.bin.join(os::HACTOOL))
             .args(args)
             .arg(file)
             .current_dir(&self.data)
@@ -166,9 +153,8 @@ impl Setup {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("hactool.exe cannot be started: {e}"))?;
+            .map_err(|e| format!("{} cannot be started: {e}", os::HACTOOL))?;
         loop {
             if let Some(s) = child.try_wait()? {
                 return Ok(s.success());
@@ -180,7 +166,7 @@ impl Setup {
 
     fn unpack(&self, game: &Package, update: &Package) -> Result<()> {
         let have = size_of_folder(&self.unpacked("romfs")).min(FILES);
-        if let Some(free) = free_space(&self.data).filter(|f| *f < FILES - have + ROOM) {
+        if let Some(free) = os::free_space(&self.data).filter(|f| *f < FILES - have + ROOM) {
             let gb = |n: u64| n as f64 / (1u64 << 30) as f64;
             return Err(format!("Not enough free disk space: {:.0} GB needed, {:.1} GB free.", gb(FILES - have + ROOM).ceil(), gb(free)).into());
         }
@@ -194,7 +180,7 @@ impl Setup {
             progress(0.0, "Checking the game files");
             let main = self.unpacked("exefs").join("main");
             let _ = fs::remove_file(&main); // (of another version, or half written)
-            self.hactool(&with("--exefsdir=extracted\\exefs"), &update.file, || {})?;
+            self.hactool(&with("--exefsdir=extracted/exefs"), &update.file, || {})?;
             if !main.exists() {
                 return Err(wrong("prod_keys", "The game could not be unpacked with these keys. They must be from firmware 22.5.0 or newer."));
             }
@@ -205,14 +191,14 @@ impl Setup {
         let files = self.unpacked("romfs");
         let shown = || progress(UNPACKING * size_of_folder(&files) as f64 / FILES as f64, "Unpacking the game");
         shown();
-        self.hactool(&with("--romfsdir=extracted\\romfs"), &update.file, shown)?;
+        self.hactool(&with("--romfsdir=extracted/romfs"), &update.file, shown)?;
         if size_of_folder(&files) < FILES {
-            return Err("Unpacking the game stopped before it was done. See data\\extracted\\.setup\\hactool.log.".into());
+            return Err("Unpacking the game stopped before it was done. See data/extracted/.setup/hactool.log.".into());
         }
         Ok(())
     }
 
-    /// The game reads its add-ons in data\dlc: the package, and the data of those that hold some.
+    /// The game reads its add-ons in data/dlc: the package, and the data of those that hold some.
     fn add_on(&self, p: &Package, keys: bool) -> Result<()> {
         let dlc = self.data.join("dlc");
         let to = dlc.join(p.file.file_name().unwrap_or_default());
@@ -239,18 +225,15 @@ impl Setup {
     /// Diablo III Recomp's own setup, which now only has the game's code left to build.
     fn build(&self) -> Result<()> {
         let (reader, writer) = std::io::pipe()?;
-        let handle = writer.as_raw_handle();
-        if unsafe { SetHandleInformation(handle as HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut child = Command::new(self.bin.join("lasrecomp.exe"))
+        let pipe = os::inherited(&writer)?;
+        let mut child = os::helper(&self.bin.join(os::GAME))
             .arg("--d3-setup")
             .current_dir(&self.data)
-            .env("D3_SETUP_OUT", format!("{:x}", handle as usize))
+            .env("LARECOMP_DATA_ROOT", &self.data)
+            .env("D3_SETUP_OUT", pipe)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Diablo III Recomp cannot be started: {e}"))?;
         drop(writer);
@@ -277,7 +260,7 @@ impl Setup {
         match failed {
             Some(why) => Err(why.into()),
             None if ready => Ok(()),
-            None => Err("Building the game's code stopped. See bin\\lasrecomp.log.".into()),
+            None => Err("Building the game's code stopped. See the log, lasrecomp.log.".into()),
         }
     }
 }
@@ -309,7 +292,7 @@ fn add_ons(dir: &Path) -> Vec<Package> {
 pub fn run(args: &Args) -> Result<()> {
     let install = absolute(args.path("install").ok_or("setup needs --install")?)?;
     let s = Setup { bin: install.join("bin"), data: install.join("data") };
-    if !s.bin.join("lasrecomp.exe").exists() || !s.bin.join("hactool.exe").exists() {
+    if !s.bin.join(os::GAME).exists() || !s.bin.join(os::HACTOOL).exists() {
         return Err("Diablo III Recomp is not installed there, or not complete.".into());
     }
     let keys = Keys(s.home());

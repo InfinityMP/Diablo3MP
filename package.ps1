@@ -1,17 +1,42 @@
-# Makes dist\Diablo3MP-<version>.zip, the mod as a launcher installs it, after "cargo build --release" in rust.
+# Makes dist\Diablo3MP-<version>.zip, the mod for Windows and Linux as a launcher installs it. First, for each system:
+#   cargo build --release (in rust), and linux/build.sh
 #   pwsh package.ps1 -Ca <the server's ca.pem>
 param([Parameter(Mandatory)][string]$Ca)
 $ErrorActionPreference = 'Stop'
-$version = (Get-Content "$PSScriptRoot\VERSION" -Raw).Trim()
+$version = (Get-Content "$PSScriptRoot/VERSION" -Raw).Trim()
 if ((Get-Content $Ca -Raw) -notmatch '^-----BEGIN CERTIFICATE-----' -or (Get-Content $Ca -Raw) -match 'PRIVATE KEY') { throw "$Ca is not a certificate alone" }
-$mod = "$PSScriptRoot\dist\diablo3mp"
-$zip = "$PSScriptRoot\dist\Diablo3MP-$version.zip"
-if (Test-Path $mod) { Remove-Item $mod -Recurse }
-New-Item -ItemType Directory $mod | Out-Null
-$built = "$PSScriptRoot\rust\target\release"
-Copy-Item "$built\diablo3mp.exe", "$built\diablo3mp_mod.dll", "$PSScriptRoot\NOTICE.md" $mod
-Copy-Item "$PSScriptRoot\rust\mod\LICENSE" "$mod\LICENSE.txt"
-Copy-Item $Ca "$mod\ca.pem"
-[ordered]@{ id = 'diablo3mp'; name = 'Diablo3MP'; version = $version } | ConvertTo-Json -Compress | Set-Content "$mod\mod.json" -NoNewline
-Compress-Archive $mod $zip -Force
-"$zip $((Get-Item $zip).Length) bytes, SHA-256 $((Get-FileHash $zip).Hash.ToLower())"
+$target = "$PSScriptRoot/rust/target"
+$programs = [ordered]@{
+    'diablo3mp.exe' = "$target/release/diablo3mp.exe"
+    'diablo3mp_mod.dll' = "$target/release/diablo3mp_mod.dll"
+    'diablo3mp' = "$target/x86_64-unknown-linux-gnu/release/diablo3mp"
+    'libdiablo3mp_mod.so' = "$target/x86_64-unknown-linux-gnu/release/libdiablo3mp_mod.so"
+}
+$info = [ordered]@{ id = 'diablo3mp'; name = 'Diablo3MP'; version = $version } | ConvertTo-Json -Compress
+$files = [ordered]@{ 'NOTICE.md' = "$PSScriptRoot/NOTICE.md"; 'LICENSE.txt' = "$PSScriptRoot/rust/mod/LICENSE"; 'ca.pem' = $Ca }
+$zip = "$PSScriptRoot/dist/Diablo3MP-$version.zip"
+New-Item -ItemType Directory -Force "$PSScriptRoot/dist" | Out-Null
+if (Test-Path $zip) { Remove-Item $zip }
+Add-Type -AssemblyName System.IO.Compression
+$out = [IO.File]::Create($zip)
+$archive = [IO.Compression.ZipArchive]::new($out, 'Create')
+function Add-Entry([string]$name, [byte[]]$bytes, [int]$mode) {
+    $entry = $archive.CreateEntry("diablo3mp/$name", 'Optimal')
+    $entry.ExternalAttributes = (0x8000 -bor $mode) -shl 16  # the Unix permissions: an unzip on Linux keeps them
+    $stream = $entry.Open(); $stream.Write($bytes); $stream.Dispose()
+}
+foreach ($name in $programs.Keys) { Add-Entry $name ([IO.File]::ReadAllBytes($programs[$name])) 0x1ED }  # 755
+foreach ($name in $files.Keys) { Add-Entry $name ([IO.File]::ReadAllBytes($files[$name])) 0x1A4 }  # 644
+Add-Entry 'mod.json' ([Text.Encoding]::UTF8.GetBytes($info)) 0x1A4
+$archive.Dispose(); $out.Dispose()
+# Unix as the system that made it (byte 5 of each central directory entry), or unzip ignores the permissions
+$b = [IO.File]::ReadAllBytes($zip)
+$end = $b.Length - 22
+$at = [BitConverter]::ToUInt32($b, $end + 16)
+for ($i = 0; $i -lt [BitConverter]::ToUInt16($b, $end + 10); $i++) {
+    if ([BitConverter]::ToUInt32($b, $at) -ne 0x02014b50) { throw 'unexpected zip layout' }
+    $b[$at + 5] = 3
+    $at += 46 + [BitConverter]::ToUInt16($b, $at + 28) + [BitConverter]::ToUInt16($b, $at + 30) + [BitConverter]::ToUInt16($b, $at + 32)
+}
+[IO.File]::WriteAllBytes($zip, $b)
+"$zip $($b.Length) bytes, SHA-256 $((Get-FileHash $zip).Hash.ToLower())"

@@ -4,7 +4,7 @@ resolver = "2"
 members = ["demonware", "server", "mod", "starter"]
 
 [workspace.package]
-version = "0.2.1"   # = VERSION
+version = "0.3.0"   # = VERSION
 edition = "2021"
 
 [profile.release]

@@ -12,10 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Networking::WinSock::*;
-
 use crate::host::{self, Req, Resp};
-use crate::{config, log, relay};
+use crate::os::errno::*;
+use crate::{config, log, os, relay};
 
 /// The server as the game sees it: 198.51.100.1 (TEST-NET-2, never a real host).
 pub const SERVER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
@@ -24,38 +23,17 @@ const GAME_LOBBY: u16 = 3074;
 pub const REAL_AUTH: u16 = 8460;
 const REAL_LOBBY: u16 = 8461;
 
-// Error numbers as the game knows them: Linux's, though its socket options are FreeBSD's.
-const E_BADF: i32 = 9;
-const E_INVAL: i32 = 22;
-const E_MFILE: i32 = 24;
-const E_AGAIN: i32 = 11;
-const E_INPROGRESS: i32 = 115;
-const E_MSGSIZE: i32 = 90;
-const E_PROTOTYPE: i32 = 91;
-const E_OPNOTSUPP: i32 = 95;
-const E_AFNOSUPPORT: i32 = 97;
-const E_NETUNREACH: i32 = 101;
-const E_TIMEDOUT: i32 = 110;
-
 const NONBLOCK: u32 = 0x2000_0000; // (in a socket's type)
 const O_NONBLOCK: u32 = 0x800;
 const MSG_PEEK_: u32 = 2;
 const MSG_DONTWAIT: u32 = 0x80;
-
-// Poll events, the game's
-const IN: i16 = 1;
-const OUT: i16 = 4;
-const ERR: i16 = 8;
-const HUP: i16 = 0x10;
-const NVAL: i16 = 0x20;
-const RDNORM: i16 = 0x40;
 
 const FIRST: usize = 3;
 const MAX: usize = 64;
 
 #[derive(Debug)]
 pub struct Sock {
-    s: SOCKET,
+    s: os::Raw,
     tcp: bool,
     nonblocking: AtomicBool,
     timeout_ms: AtomicU64,
@@ -67,50 +45,12 @@ pub struct Sock {
 
 impl Drop for Sock {
     fn drop(&mut self) {
-        relay::forget(self.s);
-        unsafe { closesocket(self.s) };
+        relay::forget(self.id());
+        os::close(self.s);
     }
 }
 
 static TABLE: Mutex<[Option<Arc<Sock>>; MAX]> = Mutex::new([const { None }; MAX]);
-
-fn last_error() -> i32 {
-    translate(unsafe { WSAGetLastError() })
-}
-
-fn translate(e: i32) -> i32 {
-    match e {
-        WSAEINTR => 4,
-        WSAEBADF | WSAENOTSOCK => E_BADF,
-        WSAEACCES => 13,
-        WSAEMFILE => E_MFILE,
-        WSAEWOULDBLOCK => E_AGAIN,
-        WSAEINPROGRESS => E_INPROGRESS,
-        WSAEALREADY => 114,
-        WSAEDESTADDRREQ => 89,
-        WSAEMSGSIZE => E_MSGSIZE,
-        WSAEPROTOTYPE => E_PROTOTYPE,
-        WSAENOPROTOOPT => 92,
-        WSAEOPNOTSUPP => E_OPNOTSUPP,
-        WSAEAFNOSUPPORT => E_AFNOSUPPORT,
-        WSAEADDRINUSE => 98,
-        WSAEADDRNOTAVAIL => 99,
-        WSAENETDOWN => 100,
-        WSAENETUNREACH => E_NETUNREACH,
-        WSAENETRESET => 102,
-        WSAECONNABORTED => 103,
-        WSAECONNRESET => 104,
-        WSAENOBUFS => 105,
-        WSAEISCONN => 106,
-        WSAENOTCONN => 107,
-        WSAESHUTDOWN => 108,
-        WSAETIMEDOUT => E_TIMEDOUT,
-        WSAECONNREFUSED => 111,
-        WSAEHOSTDOWN => 112,
-        WSAEHOSTUNREACH => 113,
-        _ => E_INVAL,
-    }
-}
 
 pub fn get(fd: u32) -> Option<Arc<Sock>> {
     TABLE.lock().unwrap().get((fd as usize).checked_sub(FIRST)?)?.clone()
@@ -159,41 +99,15 @@ fn write_address(out: &mut [u8], a: SocketAddrV4) -> u32 {
     if n > 0 { 16 } else { 0 }
 }
 
-fn native(a: SocketAddrV4) -> SOCKADDR_IN {
-    let mut v: SOCKADDR_IN = unsafe { std::mem::zeroed() };
-    v.sin_family = AF_INET;
-    v.sin_port = a.port().to_be();
-    v.sin_addr.S_un.S_addr = u32::from_ne_bytes(a.ip().octets());
-    v
-}
-
-fn from_native(v: &SOCKADDR_IN) -> SocketAddrV4 {
-    SocketAddrV4::new(unsafe { v.sin_addr.S_un.S_addr }.to_ne_bytes().into(), u16::from_be(v.sin_port))
-}
-
-const SIZE: i32 = size_of::<SOCKADDR_IN>() as i32;
-
 impl Sock {
     fn new(tcp: bool, nonblocking: bool) -> Result<Sock, i32> {
-        static START: Once = Once::new();
-        START.call_once(|| unsafe {
-            WSAStartup(0x202, &mut std::mem::zeroed());
-        });
-        unsafe {
-            let s = socket(AF_INET as i32, if tcp { SOCK_STREAM } else { SOCK_DGRAM }, 0);
-            if s == INVALID_SOCKET {
-                return Err(last_error());
-            }
-            let sock =
-                Sock { s, tcp, nonblocking: nonblocking.into(), timeout_ms: 0.into(), error: 0.into(), to_server: false.into() };
-            ioctlsocket(s, FIONBIO, &mut 1); // (waits are done here, so that they end with the game)
-            if !tcp {
-                // Without this, a player who cannot be reached makes the next receive fail.
-                let (off, mut n) = (0u32, 0u32);
-                WSAIoctl(s, SIO_UDP_CONNRESET, &off as *const u32 as _, 4, std::ptr::null_mut(), 0, &mut n, std::ptr::null_mut(), None);
-            }
-            Ok(sock)
-        }
+        let s = os::open(tcp)?; // (it never waits itself: waits are done here, so that they end with the game)
+        Ok(Sock { s, tcp, nonblocking: nonblocking.into(), timeout_ms: 0.into(), error: 0.into(), to_server: false.into() })
+    }
+
+    /// For the relay: which socket this is.
+    fn id(&self) -> usize {
+        self.s as usize
     }
 
     /// Waits for events (IN, OUT). False: not in time, or the game is stopping.
@@ -219,12 +133,10 @@ impl Sock {
 
     /// For TLS: what there is now.
     pub fn read_now(&self, b: &mut [u8]) -> io::Result<usize> {
-        let n = unsafe { recv(self.s, b.as_mut_ptr(), b.len().min(1 << 30) as i32, 0) };
-        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        os::read(self.s, b)
     }
     pub fn write_now(&self, b: &[u8]) -> io::Result<usize> {
-        let n = unsafe { send(self.s, b.as_ptr(), b.len().min(1 << 30) as i32, 0) };
-        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        os::write(self.s, b)
     }
 
     fn connect(&self, to: SocketAddrV4) -> Result<(), i32> {
@@ -232,12 +144,10 @@ impl Sock {
             log!("socket: connecting to {to} refused");
             E_NETUNREACH
         })?;
-        if unsafe { connect(self.s, &native(real) as *const _ as _, SIZE) } == 0 {
-            return Ok(());
-        }
-        match last_error() {
-            E_AGAIN if self.nonblocking.load(Relaxed) => Err(E_INPROGRESS),
-            E_AGAIN => {
+        match os::connect(self.s, real) {
+            Ok(()) => Ok(()),
+            Err(E_AGAIN | E_INPROGRESS) if self.nonblocking.load(Relaxed) => Err(E_INPROGRESS),
+            Err(E_AGAIN | E_INPROGRESS) => {
                 if !self.wait(OUT, Some(Duration::from_secs(15))) {
                     return Err(E_TIMEDOUT);
                 }
@@ -246,15 +156,16 @@ impl Sock {
                     e => Err(e),
                 }
             }
-            e => Err(e),
+            Err(e) => Err(e),
         }
     }
 
     fn take_error(&self) -> i32 {
-        let (mut v, mut n) = (0i32, 4);
-        unsafe { getsockopt(self.s, SOL_SOCKET, SO_ERROR, &mut v as *mut i32 as _, &mut n) };
         let kept = self.error.swap(0, Relaxed) as i32;
-        if v != 0 { translate(v) } else { kept }
+        match os::take_error(self.s) {
+            0 => kept,
+            e => e,
+        }
     }
 
     fn send(&self, b: &[u8], to: Option<SocketAddrV4>, flags: u32) -> Result<i32, i32> {
@@ -265,29 +176,24 @@ impl Sock {
                 let server = SocketAddrV4::new(config().server, REAL_LOBBY);
                 if real == server {
                     self.to_server.store(true, Relaxed);
-                    Some(native(real))
-                } else if relay::through_server(self.s, real) {
+                    Some(real)
+                } else if relay::through_server(self.id(), real) {
                     wrapped = Some(relay::wrap(real, b));
-                    Some(native(server))
+                    Some(server)
                 } else if relay::blocked() {
                     return Ok(b.len().min(1 << 30) as i32); // (lost on the way, as far as anyone can tell)
                 } else {
-                    Some(native(real))
+                    Some(real)
                 }
             }
             _ => None,
         };
         let packet = wrapped.as_deref().unwrap_or(b);
         loop {
-            let len = packet.len().min(1 << 30) as i32;
-            let n = match &to {
-                Some(a) => unsafe { sendto(self.s, packet.as_ptr(), len, 0, a as *const _ as _, SIZE) },
-                None => unsafe { send(self.s, packet.as_ptr(), len, 0) },
+            let e = match os::send(self.s, packet, to) {
+                Ok(n) => return Ok(if wrapped.is_some() { b.len().min(1 << 30) as i32 } else { n }),
+                Err(e) => e,
             };
-            if n >= 0 {
-                return Ok(if wrapped.is_some() { b.len().min(1 << 30) as i32 } else { n });
-            }
-            let e = last_error();
             if e != E_AGAIN || self.nonblocking.load(Relaxed) || flags & MSG_DONTWAIT != 0 || !self.wait(OUT, None) {
                 return Err(e);
             }
@@ -295,8 +201,12 @@ impl Sock {
     }
 
     fn recv(&self, b: &mut [u8], flags: u32) -> Result<(i32, SocketAddrV4), i32> {
+        // Not straight into the game's memory: where the renderer watches it for writes, Linux would refuse this one.
         if self.tcp {
-            return self.recv_raw(b, flags);
+            let mut room = vec![0u8; b.len().min(1 << 18)];
+            let (n, from) = self.recv_raw(&mut room, flags)?;
+            b[..n as usize].copy_from_slice(&room[..n as usize]);
+            return Ok((n, from));
         }
         // (room for the relay's header in front of a full packet)
         let mut room = vec![0u8; b.len().min(1 << 16) + relay::HEAD];
@@ -310,12 +220,12 @@ impl Sock {
         let got = &room[..n as usize];
         let (packet, from) = match relay::unwrap(got).filter(|_| from == SocketAddrV4::new(SERVER, GAME_LOBBY)) {
             Some(player) => {
-                relay::heard(self.s, player, true);
+                relay::heard(self.id(), player, true);
                 (&got[relay::HEAD..], player)
             }
             None => {
                 if from.ip() != &SERVER {
-                    relay::heard(self.s, from, false);
+                    relay::heard(self.id(), from, false);
                 }
                 (got, from)
             }
@@ -328,48 +238,33 @@ impl Sock {
     fn recv_raw(&self, b: &mut [u8], flags: u32) -> Result<(i32, SocketAddrV4), i32> {
         let end = self.limit().map(|d| Instant::now() + d);
         loop {
-            let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-            let mut size = SIZE;
-            let peek = if flags & MSG_PEEK_ != 0 { MSG_PEEK } else { 0 };
-            let len = b.len().min(1 << 30) as i32;
-            let n = unsafe { recvfrom(self.s, b.as_mut_ptr(), len, peek, &mut a as *mut _ as _, &mut size) };
-            if n >= 0 {
-                return Ok((n, inward(from_native(&a))));
-            }
-            match last_error() {
-                E_AGAIN => {
+            match os::receive(self.s, b, flags & MSG_PEEK_ != 0) {
+                Ok((n, from)) => return Ok((n, inward(from))),
+                Err(E_AGAIN) => {
                     let left = end.map(|e| e.saturating_duration_since(Instant::now()));
                     if self.nonblocking.load(Relaxed) || flags & MSG_DONTWAIT != 0 || !self.wait(IN, left) {
                         return Err(E_AGAIN);
                     }
                 }
-                E_MSGSIZE => return Ok((len, inward(from_native(&a)))), // (cut to the buffer, as on the console)
-                e => return Err(e),
+                Err(e) => return Err(e),
             }
         }
     }
 
     fn bind(&self, mut a: SocketAddrV4) -> Result<SocketAddrV4, i32> {
         a.set_ip(Ipv4Addr::UNSPECIFIED);
-        if unsafe { bind(self.s, &native(a) as *const _ as _, SIZE) } != 0 {
+        if let Err(e) = os::bind(self.s, a) {
             // Another copy of the game on this computer has the port: any other will do, the server tells the players.
-            let any = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-            if self.tcp || unsafe { bind(self.s, &any as *const _ as _, SIZE) } != 0 {
-                return Err(last_error());
+            if self.tcp {
+                return Err(e);
             }
+            os::bind(self.s, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
         }
         self.name(false)
     }
 
     fn name(&self, peer: bool) -> Result<SocketAddrV4, i32> {
-        let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-        let mut size = SIZE;
-        let p = &mut a as *mut _ as _;
-        let r = unsafe { if peer { getpeername(self.s, p, &mut size) } else { getsockname(self.s, p, &mut size) } };
-        if r != 0 {
-            return Err(last_error());
-        }
-        let a = from_native(&a);
+        let a = os::name(self.s, peer)?;
         Ok(match (peer, a.port()) {
             (true, REAL_AUTH) if self.tcp => SocketAddrV4::new(SERVER, GAME_AUTH),
             (true, REAL_LOBBY) => SocketAddrV4::new(SERVER, GAME_LOBBY),
@@ -378,61 +273,39 @@ impl Sock {
     }
 
     fn set_option(&self, level: u32, option: u32, v: &[u8]) {
-        let set = |level: i32, option: i32| unsafe { setsockopt(self.s, level, option, v.as_ptr(), v.len().min(4) as i32) };
         match (level, option) {
             (0xffff, 0x1006) if v.len() >= 16 => {
                 let n = |at: usize| i64::from_le_bytes(v[at..at + 8].try_into().unwrap()).max(0) as u64;
                 self.timeout_ms.store(n(0) * 1000 + n(8) / 1000, Relaxed);
             }
-            (0xffff, 0x8 | 0x20 | 0x1001 | 0x1002) if v.len() >= 4 => _ = set(SOL_SOCKET, option as i32), // (same numbers)
-            (6, 1) if v.len() >= 4 => _ = set(IPPROTO_TCP, TCP_NODELAY),
-            _ => {}
+            _ => {
+                if let Some(v) = v.first_chunk() {
+                    os::set_option(self.s, level, option, v);
+                }
+            }
         }
     }
 }
 
 /// Waits up to ms for any of the sockets; returns how many have something, each with its events.
 fn poll(list: &mut [(Option<&Sock>, i16, i16)], ms: i32) -> usize {
-    let mut fds: Vec<WSAPOLLFD> = Vec::new();
-    for (s, events, found) in list.iter_mut() {
-        *found = if s.is_none() { NVAL } else { 0 };
-        if let Some(s) = s {
-            let read = if *events & (IN | RDNORM) != 0 { POLLRDNORM } else { 0 };
-            let write = if *events & OUT != 0 { POLLWRNORM } else { 0 };
-            fds.push(WSAPOLLFD { fd: s.s, events: read | write, revents: 0 });
-        }
+    if list.is_empty() {
+        std::thread::sleep(Duration::from_millis(ms.max(0) as u64)); // (Windows does not wait on an empty list)
+        return 0;
     }
-    if fds.is_empty() || fds.len() < list.len() {
-        // (an unknown socket answers at once; Windows does not wait on an empty list)
-        if fds.is_empty() && list.is_empty() {
-            std::thread::sleep(Duration::from_millis(ms.max(0) as u64));
-            return 0;
-        }
+    let known: Vec<_> = list.iter().filter_map(|(s, events, _)| s.map(|s| (s.s, *events))).collect();
+    let mut results = Vec::new().into_iter();
+    if !known.is_empty() {
+        results = os::poll(&known, if known.len() < list.len() { 0 } else { ms }).into_iter(); // (an unknown one answers at once)
     }
-    if !fds.is_empty() {
-        unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, if fds.len() < list.len() { 0 } else { ms }) };
-    }
-    let mut results = fds.iter();
     for (s, events, found) in list.iter_mut() {
         if s.is_none() {
+            *found = NVAL;
             continue;
         }
-        let r = results.next().map_or(0, |f| f.revents);
-        if r & POLLRDNORM != 0 {
-            *found |= *events & (IN | RDNORM);
-        }
-        if r & POLLWRNORM != 0 {
-            *found |= OUT;
-        }
-        if r & POLLERR != 0 {
-            *found |= ERR;
-        }
-        if r & POLLHUP != 0 {
-            *found |= HUP | (*events & (IN | RDNORM));
-        }
-        if r & POLLNVAL != 0 {
-            *found |= NVAL;
-        }
+        let r = results.next().unwrap_or(0);
+        let read = *events & (IN | RDNORM);
+        *found = r & (OUT | ERR | HUP | NVAL) | if r & (IN | RDNORM | HUP) != 0 { read } else { 0 };
     }
     list.iter().filter(|e| e.2 != 0).count()
 }
@@ -595,8 +468,7 @@ pub fn bsd(req: &Req, resp: &mut Resp) {
                     s.nonblocking.store(b.iter().take(4).any(|v| *v != 0), Relaxed);
                 }
                 0x4004_667f => {
-                    let mut n = 0u32;
-                    unsafe { ioctlsocket(s.s, FIONREAD, &mut n) };
+                    let n = os::waiting_bytes(s.s);
                     if let Some(out) = req.output(0).get_mut(..4) {
                         out.copy_from_slice(&n.to_le_bytes());
                     }
@@ -619,7 +491,7 @@ pub fn bsd(req: &Req, resp: &mut Resp) {
             0
         }),
         22 => sock().map(|s| {
-            unsafe { shutdown(s.s, req.u32(4).min(2) as i32) };
+            os::shut_down(s.s, req.u32(4));
             0
         }),
         23 => Ok(0),
@@ -645,10 +517,10 @@ fn keep_alive() {
     let packet = relay::keep_alive();
     while !host::stopping() {
         std::thread::sleep(Duration::from_secs(15));
-        let server = native(SocketAddrV4::new(config().server, REAL_LOBBY));
+        let server = SocketAddrV4::new(config().server, REAL_LOBBY);
         let socks: Vec<Arc<Sock>> = TABLE.lock().unwrap().iter().flatten().filter(|s| s.to_server.load(Relaxed)).cloned().collect();
         for s in socks {
-            unsafe { sendto(s.s, packet.as_ptr(), packet.len() as i32, 0, &server as *const _ as _, SIZE) };
+            let _ = os::send(s.s, &packet, Some(server));
         }
     }
 }

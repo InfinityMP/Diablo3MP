@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Diablo3MP, loaded into Diablo III Recomp by its starter. It stands in for the Switch's network services, so the
+//! Diablo3MP, a mod for InfinityMP's Diablo III Recomp (its runtime/mod_api.h), which loads it. It stands in for the Switch's network services, so the
 //! game's own online code reaches a Diablo3MP server. Set by the starter, for one run:
 //!   D3MP_SERVER  the server's IPv4 address
 //!   D3MP_CA      the file with the certificate authority to trust
 //!   D3MP_ENDPOINT  the server's own URL, which identity tokens are made for
 //!   D3MP_IDENTITY  the Identity Provider's URL
 //!   D3MP_NAME    the player's gamertag
-//!   D3MP_KEY     this device's key for it (taken out of the environment when read)
+//!   D3MP_KEY     this device's key for it (taken out of the environment)
 //!   D3MP_LOG     the log file
 //!   D3MP_TRACE   (optional) also log the network calls
 //!   D3MP_RELAY   (optional) for testing: always (every other player through the server) or blocked (no direct
 //!                packets between players, so the switch to the server happens)
 //! Without D3MP_SERVER, nothing is changed.
 
-#[cfg(not(all(windows, target_pointer_width = "64")))]
-compile_error!("Diablo3MP runs in the Windows x64 build of Diablo III Recomp");
+#[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+compile_error!("Diablo3MP runs in the Windows and Linux x86-64 builds of Diablo III Recomp");
 
 mod account;
 mod friends;
@@ -22,11 +22,12 @@ mod host;
 mod identity;
 mod names;
 mod network;
+mod os;
 mod relay;
 mod sockets;
 mod tls;
 
-use std::ffi::c_void;
+use std::ffi::{c_char, CString};
 use std::fs::File;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::{Mutex, OnceLock};
@@ -91,9 +92,11 @@ fn find(name: &[u8]) -> Option<*mut host::Service> {
     })
 }
 
-fn load() -> Result<(), &'static str> {
+fn load(api: *const host::Api) -> Result<(), String> {
     let var = |n| std::env::var(n).ok().filter(|v| !v.is_empty());
     let Some(server) = var("D3MP_SERVER") else { return Ok(()) };
+    // (a copy that the game itself started, for "Restart": the key is gone, so it plays offline)
+    let Some(key) = var("D3MP_KEY") else { return Ok(()) };
     if let Some(f) = var("D3MP_LOG").and_then(|p| File::create(p).ok()) {
         let _ = LOG.set((Mutex::new(f), Instant::now()));
     }
@@ -102,26 +105,19 @@ fn load() -> Result<(), &'static str> {
     let endpoint = var("D3MP_ENDPOINT").ok_or("no D3MP_ENDPOINT")?;
     let identity = var("D3MP_IDENTITY").ok_or("no D3MP_IDENTITY")?;
     let gamertag = var("D3MP_NAME").ok_or("no D3MP_NAME")?;
-    let key = var("D3MP_KEY").ok_or("no D3MP_KEY")?;
     std::env::remove_var("D3MP_KEY");
     let _ = CONFIG.set(Config { server, ca, endpoint, identity, gamertag, key });
-    unsafe { host::install()? };
+    unsafe { host::install(api)? };
     log!("Diablo3MP {}: server {server}", env!("CARGO_PKG_VERSION"));
     Ok(())
 }
 
 /// # Safety
-/// Called by Windows.
+/// Called by the runtime, with its table: runtime/mod_api.h. NULL: all is well; or what is wrong.
 #[no_mangle]
-pub unsafe extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i32 {
-    if reason != 1 {
-        return 1;
-    }
-    match load() {
-        Ok(()) => 1,
-        Err(e) => {
-            log!("not loaded: {e}");
-            0 // (the starter sees it, and does not start the game)
-        }
-    }
+pub unsafe extern "C" fn d3_mod_start(api: *const host::Api) -> *const c_char {
+    let done = std::panic::catch_unwind(|| load(api)).unwrap_or_else(|_| Err("it failed".into()));
+    let Err(why) = done else { return std::ptr::null() };
+    log!("not loaded: {why}");
+    CString::new(why).unwrap_or_default().into_raw()
 }
