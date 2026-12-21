@@ -157,7 +157,11 @@ fn achievements(data: &[u8]) -> Option<Vec<(u64, i64)>> {
     let snapshot = Message::read(data)?.message(21)?.message(2)?;
     let records = snapshot.bytes(1).filter_map(Message::read);
     // (completion is an int32: -1, a varint of 64 bits, is "not yet")
-    Some(records.filter_map(|r| Some((r.number(1)?, r.number(2)? as i64))).filter(|a| a.1 >= EARLIEST).collect())
+    let mut all: Vec<(u64, i64)> = records.filter_map(|r| Some((r.number(1)?, r.number(2)? as i64))).filter(|a| a.1 >= EARLIEST).collect();
+    // (the game keeps each one twice: once each, at its first time)
+    all.sort_unstable();
+    all.dedup_by_key(|a| a.0);
+    Some(all)
 }
 
 /// How many achievements a player has earned, and the recent ones (newest first), for a Discord bot to tell.
@@ -389,16 +393,24 @@ mod tests {
             field(&mut r, 2, Number(at as u64));
             field(&mut snapshot, 1, Bytes(&r));
         }
-        let mut late = Vec::new();
-        field(&mut late, 1, Number(7));
-        field(&mut late, 2, Number((t + 3600) as u64));
-        field(&mut snapshot, 1, Bytes(&late));
+        // (the game's second copy of each: the first time counts)
+        for at in [t + 3600, t + 7200] {
+            let mut late = Vec::new();
+            field(&mut late, 1, Number(7));
+            field(&mut late, 2, Number(at as u64));
+            field(&mut snapshot, 1, Bytes(&late));
+        }
+        let mut again = Vec::new();
+        field(&mut again, 1, Number(74_987_243_307_034));
+        field(&mut again, 2, Number((t - 1800) as u64));
+        field(&mut snapshot, 1, Bytes(&again));
         let (mut console, mut account) = (Vec::new(), Vec::new());
         field(&mut console, 2, Bytes(&snapshot));
         field(&mut account, 21, Bytes(&console));
 
         let all = achievements(&account).unwrap();
-        assert_eq!(all.len(), 4, "-1 is not earned");
+        assert_eq!(all.len(), 4, "-1 is not earned, and each counts once");
+        assert!(all.contains(&(7, t + 3600)) && all.contains(&(74_987_243_307_034, t - 3600)), "at its first time");
         let v = earned(all, t);
         assert_eq!(v["earned"], json!(4));
         let ids: Vec<&str> = v["recent"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
