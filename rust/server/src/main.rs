@@ -12,10 +12,15 @@
 //!   D3MP_NAME      the server's name there
 //!   D3MP_REGION    (optional) its region, such as sa-east
 //!
+//! A status page on the same machine can ask who plays with whom (GET /seat/v1/lobbies), by these:
+//!   D3MP_STATS_PORT        the port, on 127.0.0.1 only
+//!   D3MP_STATS_TOKEN_FILE  a file with the token it must send
+//!
 //! export prints what a website shows (leaderboards and heroes) as JSON, also while the server runs.
 
 mod announce;
 mod identity;
+mod status;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
@@ -232,6 +237,10 @@ async fn main() -> Result<(), Error> {
     let udp = UdpSocket::bind((bind, LOBBY_PORT)).await?;
     let endpoint = format!("https://{host}:{AUTH_PORT}");
     let listing = if only_local { None } else { announce::Listing::from_environment(Path::new(&data), &endpoint, &url)? };
+    let status = match status::Status::from_environment()? {
+        Some(s) => Some((s.listen().await?, Arc::new(s))),
+        None => None,
+    };
     let identity = Arc::new(Identity::new(&url, endpoint));
     log!("Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow");
     let who = if only_local { "local players only" } else { "open to the internet" };
@@ -242,6 +251,10 @@ async fn main() -> Result<(), Error> {
     if let Some(listing) = listing {
         let l = lobby.clone();
         std::thread::spawn(move || listing.keep(&l));
+    }
+    if let Some((listener, s)) = status {
+        log!("lobby list: {} for this machine", listener.local_addr()?);
+        tokio::spawn(s.serve(listener, lobby.clone()));
     }
     let l = lobby.clone();
     tokio::spawn(async move { nat::serve(udp, SocketAddrV4::new(ip, LOBBY_PORT), &l).await });

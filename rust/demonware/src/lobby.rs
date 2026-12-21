@@ -13,6 +13,7 @@ use tokio::time::timeout;
 
 use crate::channel::{self, Derived, Keys};
 use crate::games::{Caller, Games};
+use crate::lobbies::{self, Seen};
 use crate::ticket::{self, Player, Tickets};
 use crate::store::Store;
 use crate::wire::{self, Reader, Writer};
@@ -96,6 +97,17 @@ impl Lobby {
     /// Public games open now.
     pub fn games(&self) -> usize {
         self.state.lock().unwrap().games.count()
+    }
+
+    /// The games open now with their players, for a status page.
+    pub fn lobbies(&self) -> serde_json::Value {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let s = self.state.lock().unwrap();
+        let session = |id| s.presence.get(&id).and_then(|p| lobbies::session(&p.data));
+        let players = s.online.values().map(|o| Seen { id: o.player.id, name: o.player.name.clone(), session: session(o.player.id) }).collect();
+        let games = s.games.public();
+        drop(s);
+        lobbies::view(at, players, &games)
     }
 
     /// Ends an account's connections and tickets.

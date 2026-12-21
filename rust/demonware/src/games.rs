@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::lobbies::{Public, Session};
 use crate::wire::{self, Reader, Writer};
 
 const CREATE: u8 = 1;
@@ -40,6 +41,13 @@ fn info(r: &mut Reader) -> Option<Info> {
     (i.addr.len() <= 256 && i.attrs.len() <= MAX_INFO).then_some(i)
 }
 
+/// The session in a game's attributes: after three numbers, its id and its key.
+fn session(attrs: &[u8]) -> Option<Session> {
+    let mut r = Reader::new(attrs.get(15..)?);
+    let (id, key) = (r.blob()?, r.blob()?);
+    [id, key].concat().try_into().ok()
+}
+
 #[derive(Default)]
 pub struct Games(HashMap<[u8; 8], Game>);
 
@@ -58,6 +66,13 @@ impl Games {
     /// How many public games are open, full ones too.
     pub fn count(&self) -> usize {
         self.0.values().filter(|g| g.updated.elapsed() < STALE).count()
+    }
+
+    /// The public games open now, in the order their hosts connected.
+    pub fn public(&self) -> Vec<Public> {
+        let mut all: Vec<_> = self.0.values().filter(|g| g.updated.elapsed() < STALE).collect();
+        all.sort_by_key(|g| (g.conn, g.host_id));
+        all.iter().map(|g| Public { host: g.host_id, max: g.max, session: session(&g.attrs) }).collect()
     }
 
     fn own(&mut self, c: Caller, r: &mut Reader) -> Option<&mut Game> {
@@ -231,6 +246,8 @@ mod tests {
         assert_eq!(find(&mut games, guest, 70, 4), 0);
 
         assert_eq!(games.count(), 1);
+        let public = games.public();
+        assert_eq!((public[0].host, public[0].max, public[0].session), (10, 4, Some([0; 24])));
         games.left(1);
         assert_eq!(games.count(), 0);
         assert!(games.0.is_empty());

@@ -6,6 +6,7 @@ mod channel;
 pub mod export;
 mod files;
 mod games;
+mod lobbies;
 pub mod lobby;
 pub mod nat;
 mod stats;
