@@ -256,6 +256,7 @@ dependencies = [
 name = "diablo3mp-starter"
 version = "0.3.2"
 dependencies = [
+ "flate2",
  "libc",
  "windows-sys 0.59.0",
 ]

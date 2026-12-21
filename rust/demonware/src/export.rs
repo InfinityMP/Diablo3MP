@@ -1,4 +1,7 @@
-//! What the server keeps about its players, as JSON for a website: leaderboards and heroes.
+//! What the server keeps about its players, as JSON for a website: leaderboards, heroes and achievements.
+//!
+//! Achievements are the game's own (not Nintendo's), from the account players upload: how many each has earned, and the
+//! ones earned in the last days by id (`diablo3mp achievements` prints their names from one's own game files).
 //!
 //! Players are named by their Infinity account's ID and their gamertag now. Guests' heroes are left out.
 //! Heroes are saved on the players' own computers, so the server checks none of this ("checked": false).
@@ -15,6 +18,12 @@ const TOP: u32 = 100;
 /// Heroes played in the last 90 days, the last 15 of each player.
 const DAYS: i64 = 90;
 const HEROES: usize = 15;
+/// Achievements earned in the last 7 days, the newest 50 of each player: a bot that reads every snapshot sees each one
+/// at least once. Older ones are only counted.
+const RECENT_DAYS: i64 = 7;
+const RECENT: usize = 50;
+/// A completion before this (2010) is not a time: the achievement is not earned yet.
+const EARLIEST: i64 = 1_262_304_000;
 /// The Identity Provider takes 5 MiB. Boards come first, newest season first; then players, last played first.
 const MAX_BOARDS: usize = 5 << 19;
 const MAX_ALL: usize = 9 << 19;
@@ -142,6 +151,26 @@ fn paragon(data: &[u8]) -> Option<u64> {
     partitions.find(|p| p.number(1) == Some(0))?.number(8)
 }
 
+/// D3.Account.SavedDefinition: the achievements earned (console_data's achievement_snapshot, D3.Achievements.Snapshot)
+/// and when, by the player's clock.
+fn achievements(data: &[u8]) -> Option<Vec<(u64, i64)>> {
+    let snapshot = Message::read(data)?.message(21)?.message(2)?;
+    let records = snapshot.bytes(1).filter_map(Message::read);
+    // (completion is an int32: -1, a varint of 64 bits, is "not yet")
+    Some(records.filter_map(|r| Some((r.number(1)?, r.number(2)? as i64))).filter(|a| a.1 >= EARLIEST).collect())
+}
+
+/// How many achievements a player has earned, and the recent ones (newest first), for a Discord bot to tell.
+fn earned(mut all: Vec<(u64, i64)>, at: i64) -> Value {
+    let count = all.len();
+    all.retain(|a| a.1 > at - RECENT_DAYS * 86_400 && a.1 <= at + 86_400);
+    all.sort_by_key(|a| (std::cmp::Reverse(a.1), a.0));
+    all.truncate(RECENT);
+    // (ids as text: they can be larger than a JSON number keeps exactly)
+    let recent: Vec<Value> = all.iter().map(|(id, at)| json!({"id": id.to_string(), "at": at})).collect();
+    json!({"earned": count, "recent": recent})
+}
+
 /// D3.Leaderboard.Metadata, as it is or, after a 0 (which no message starts with), compressed.
 fn metadata(details: &[u8]) -> Option<Vec<u8>> {
     let Some(b) = details.strip_prefix(&[0]) else { return Some(details.to_vec()) };
@@ -213,8 +242,9 @@ fn fitting(all: Vec<Value>, size: usize) -> (Vec<Value>, usize, usize) {
 pub fn export(store: &Store) -> rusqlite::Result<Value> {
     let names: Names = store.players()?.into_iter().map(|(id, uid, name)| (id, (uid, name))).collect();
     let files = store.files()?;
-    let paragons: HashMap<u64, u64> =
-        files.iter().filter(|f| f.name == "account").filter_map(|f| Some((f.account, paragon(&f.data)?))).collect();
+    let accounts = || files.iter().filter(|f| f.name == "account");
+    let paragons: HashMap<u64, u64> = accounts().filter_map(|f| Some((f.account, paragon(&f.data)?))).collect();
+    let mut achieved: HashMap<u64, Value> = accounts().filter_map(|f| Some((f.account, earned(achievements(&f.data)?, now())))).collect();
     let mut heroes: HashMap<u64, Vec<Value>> = HashMap::new();
     for f in files.iter().filter(|f| f.written > now() - DAYS * 86_400) {
         let Some(id) = f.name.strip_prefix("hero-") else { continue };
@@ -229,7 +259,9 @@ pub fn export(store: &Store) -> rusqlite::Result<Value> {
         let Some((uid, name)) = names.get(&account).filter(|(uid, _)| !uid.is_empty()) else { continue };
         heroes.sort_by_key(last);
         heroes.truncate(HEROES);
-        players.push(((last(&heroes[0]).0, uid.clone()), json!({"uid": uid, "name": name, "heroes": heroes})));
+        let achievements = achieved.remove(&account).unwrap_or(Value::Null);
+        let player = json!({"uid": uid, "name": name, "heroes": heroes, "achievements": achievements});
+        players.push(((last(&heroes[0]).0, uid.clone()), player));
     }
     players.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -343,6 +375,49 @@ mod tests {
         for (k, want) in [("party", json!([who("a", "Ana"), who("b", "Bia")])), ("class", json!("demon-hunter")), ("tier", json!(101)), ("timeMs", json!(583_021))] {
             is(r, k, want);
         }
+    }
+
+    #[test]
+    fn achievements_earned() {
+        use Field::*;
+        let t = now();
+        let mut snapshot = Vec::new();
+        // (recent; recent but not earned: -1; earned long ago; a big id; in an hour: the player's clock runs ahead)
+        for (id, at) in [(74_987_243_307_034, t - 3600), (5, -1), (6, t - 30 * 86_400), (u64::MAX - 1, t - 60)] {
+            let mut r = Vec::new();
+            field(&mut r, 1, Number(id));
+            field(&mut r, 2, Number(at as u64));
+            field(&mut snapshot, 1, Bytes(&r));
+        }
+        let mut late = Vec::new();
+        field(&mut late, 1, Number(7));
+        field(&mut late, 2, Number((t + 3600) as u64));
+        field(&mut snapshot, 1, Bytes(&late));
+        let (mut console, mut account) = (Vec::new(), Vec::new());
+        field(&mut console, 2, Bytes(&snapshot));
+        field(&mut account, 21, Bytes(&console));
+
+        let all = achievements(&account).unwrap();
+        assert_eq!(all.len(), 4, "-1 is not earned");
+        let v = earned(all, t);
+        assert_eq!(v["earned"], json!(4));
+        let ids: Vec<&str> = v["recent"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["7", "18446744073709551614", "74987243307034"], "newest first, the old one only counted");
+        assert_eq!(v["recent"][2]["at"], json!(t - 3600));
+        assert!(achievements(b"\x0a\x00").is_none(), "an account without them");
+
+        let s = Store::in_memory().unwrap();
+        s.seen(8, "a", "Ana").unwrap();
+        let mut digest = Vec::new();
+        field(&mut digest, 5, Number(140));
+        digest.extend([4 << 3 | 5, 0xB1, 0x81, 0x46, 0x1D]);
+        field(&mut digest, 6, Number(0));
+        let mut saved = Vec::new();
+        field(&mut saved, 2, Bytes(&digest));
+        s.put(8, "hero-00112233445566aa", &saved).unwrap();
+        assert_eq!(export(&s).unwrap()["players"][0]["achievements"], Value::Null, "no account uploaded yet");
+        s.put(8, "account", &account).unwrap();
+        assert_eq!(export(&s).unwrap()["players"][0]["achievements"]["earned"], json!(4));
     }
 
     #[test]

@@ -68,6 +68,14 @@ prints them as JSON for a website, also while the server runs:
 
 Heroes live on the players' own computers, so the server cannot check scores or heroes: each is marked `"checked": false`.
 
+Each player also has `achievements`: the game's own (Diablo III's, not Nintendo's), from the account the game uploads.
+`earned` counts them; `recent` lists those earned in the last 7 days, newest first (at most 50), as `{"id", "at"}` with
+`at` in Unix seconds on the player's clock. `null`: no account uploaded yet. Read every snapshot and tell each `id` once
+per player, and a bot sees every achievement. Their names are the game's text, so they are not here: the starter prints
+them from your own game files, one per line (id, points, title, description, separated by tabs):
+
+    diablo3mp achievements --install <folder> > achievements.tsv
+
 ## Play
 
 [InfinityMP's build of Diablo III Recomp](https://github.com/InfinityMP/Diablo3Recomp) must be unpacked in a folder: it

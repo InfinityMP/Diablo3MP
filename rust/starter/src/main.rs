@@ -4,6 +4,7 @@
 //!
 //!   diablo3mp setup --install <folder> [--game <nsp> --update <nsp> --keys <prod.keys>] [--dlc <folder>]
 //!   diablo3mp play --install <folder> [--settings <file>] [--save <folder>]
+//!   diablo3mp achievements --install <folder>    (for a server's Discord bot: achievements.rs)
 //!
 //! setup: see setup.rs. play ends with the game, and with its exit code. The settings file (settings.ini next to this
 //! program if not given):
@@ -19,6 +20,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")] // (no console window; see os::console)
 
+mod achievements;
 mod os;
 mod setup;
 
@@ -176,7 +178,8 @@ fn main() {
     let done = Args::read(list).map_err(Into::into).and_then(|args| match what.to_str() {
         Some("setup") => setup::run(&args).map(|()| 0),
         Some("play") => play(&args),
-        _ => Err("usage: diablo3mp setup|play --install <folder> ...".into()),
+        Some("achievements") => achievements::run(args.path("install").ok_or("achievements needs --install")?).map(|()| 0),
+        _ => Err("usage: diablo3mp setup|play|achievements --install <folder> ...".into()),
     });
     std::process::exit(done.unwrap_or_else(|e| {
         println!("{e}");

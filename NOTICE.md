@@ -11,6 +11,8 @@ Diablo3MP, Copyright (C) 2026 anarqz and contributors.
   with additional terms).
 - `rust/mod/` and `rust/starter/`: GNU GPL-2.0-or-later (`rust/mod/LICENSE`). They are loaded into Diablo III Recomp
   (GPL-2.0) and contain no code of the two above.
+- `rust/starter/src/achievements.rs` reads the game's archives as Diablo III Recomp's
+  `source/tools/textures/d3_cpk_read.py` does (GPL-2.0), https://github.com/InfinityMP/Diablo3Recomp: a Rust port.
 - Third-party Rust crates are under their own licenses; see `rust/Cargo.lock`.
 
 Diablo is a trademark of Blizzard Entertainment, Inc. This project is not affiliated with Blizzard Entertainment,
