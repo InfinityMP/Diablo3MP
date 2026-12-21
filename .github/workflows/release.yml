@@ -39,7 +39,8 @@ jobs:
         run: |
           $rust = (Select-String ../linux/Containerfile -Pattern '^ARG RUST=(.+)$').Matches.Groups[1].Value.Trim()
           rustup toolchain install $rust --profile minimal && rustup default $rust
-          cargo test --release && cargo build --release
+          # (the mod apart from the server: together, the mod would get the server's TLS library, under another license)
+          cargo test --release && cargo build --release -p diablo3mp-mod -p diablo3mp-starter
           exit $LASTEXITCODE
       - uses: actions/download-artifact@v4
         with:

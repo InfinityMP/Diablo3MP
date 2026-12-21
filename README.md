@@ -23,9 +23,11 @@ Windows x64, with [Rust](https://rustup.rs):
 
     cd rust
     cargo test --release
-    cargo build --release
+    cargo build --release -p diablo3mp-server
+    cargo build --release -p diablo3mp-mod -p diablo3mp-starter
 
-The programs are in `rust/target/release`.
+The programs are in `rust/target/release`. Build the mod apart from the server, as here: together, it would get the
+server's TLS library, whose license does not go with the mod's.
 
 Linux x86-64, with podman (in WSL too): `linux/build.sh` tests and builds the mod and the starter in an Ubuntu 22.04
 container, into `rust/target/x86_64-unknown-linux-gnu/release`. They run on glibc 2.35 or newer with OpenSSL 3. The

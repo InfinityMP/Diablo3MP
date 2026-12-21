@@ -1,5 +1,5 @@
 # Makes dist\Diablo3MP-<version>.zip, the mod for Windows and Linux as a launcher installs it. First, for each system:
-#   cargo build --release (in rust), and linux/build.sh
+#   cargo build --release -p diablo3mp-mod -p diablo3mp-starter (in rust), and linux/build.sh
 #   pwsh package.ps1 -Ca <the server's ca.pem>
 param([Parameter(Mandatory)][string]$Ca)
 $ErrorActionPreference = 'Stop'
