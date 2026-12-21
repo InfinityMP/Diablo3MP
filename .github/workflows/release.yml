@@ -1,0 +1,85 @@
+# Every push tests and builds the mod for Windows x64 and Linux x86-64. A tag v<VERSION> also makes a DRAFT release with
+#   Diablo3MP-<version>.zip   what Infinity Launcher installs: the programs for both systems, in one zip
+#   SHA256SUMS
+# A person publishes the draft.
+#
+# Repository variable it reads (none of them is a secret): D3MP_CA, the certificate authority of the server players sign
+# in to (its ca.pem, the certificate alone).
+name: Release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash linux/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            rust/target/x86_64-unknown-linux-gnu/release/diablo3mp
+            rust/target/x86_64-unknown-linux-gnu/release/libdiablo3mp_mod.so
+          if-no-files-found: error
+
+  package:
+    needs: linux
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and build for Windows
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $rust = (Select-String ../linux/Containerfile -Pattern '^ARG RUST=(.+)$').Matches.Groups[1].Value.Trim()
+          rustup toolchain install $rust --profile minimal && rustup default $rust
+          cargo test --release && cargo build --release
+          exit $LASTEXITCODE
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: rust/target/x86_64-unknown-linux-gnu/release
+      - name: Package
+        shell: pwsh
+        env:
+          CA: ${{ vars.D3MP_CA }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($env:TAG -and $env:TAG -ne "v$version") { throw "tag $env:TAG, VERSION $version" }
+          Set-Content "$env:RUNNER_TEMP/ca.pem" $env:CA
+          ./package.ps1 -Ca "$env:RUNNER_TEMP/ca.pem"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - name: Draft release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum *.zip > SHA256SUMS
+          gh release create "$TAG" --draft --verify-tag --title "Diablo3MP ${TAG#v}" \
+            --notes "Diablo3MP ${TAG#v} for Windows and Linux: install and start it from Infinity Launcher, which signs you in with your Infinity account." *
