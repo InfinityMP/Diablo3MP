@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::channel::{self, Derived, Keys};
+use crate::flood::{Flood, Kind, Mode, Verdict, Who};
 use crate::games::{Caller, Games};
 use crate::lobbies::{self, Seen};
 use crate::ticket::{self, Player, Tickets};
@@ -62,6 +63,7 @@ pub struct Lobby {
     store: Store,
     state: Mutex<State>,
     connections: AtomicU64,
+    pub flood: Flood,
 }
 
 struct Request<'a> {
@@ -72,8 +74,35 @@ struct Request<'a> {
 }
 
 impl Lobby {
-    pub fn new(store: Store) -> Self {
-        Lobby { tickets: Tickets::default(), store, state: Mutex::default(), connections: AtomicU64::default() }
+    pub fn new(store: Store, flood: Mode) -> Self {
+        Lobby { tickets: Tickets::default(), store, state: Mutex::default(), connections: AtomicU64::default(), flood: Flood::new(flood) }
+    }
+
+    /// Counts one request of a signed-in player. Err: it is refused, for this reason, and true if the player was kicked.
+    pub fn count(&self, player: &Player, ip: IpAddr, kind: Kind) -> Result<(), (String, bool)> {
+        match self.flood.count(Who::Player(player.id), kind, || format!("name {:?}, address {ip}", player.name)) {
+            Verdict::Serve => Ok(()),
+            Verdict::Refuse(why) => Err((why, false)),
+            Verdict::Kick(why) => {
+                self.expel(player.id & !7);
+                Err((why, true))
+            }
+        }
+    }
+
+    /// Counts one request from before sign-in, or over UDP: who is the address it came from.
+    pub fn count_address(&self, who: Who, ip: IpAddr, kind: Kind) -> Result<(), String> {
+        let shown = || {
+            let s = self.state.lock().unwrap();
+            let mut here: Vec<&str> = s.online.values().filter(|o| o.ip == ip).map(|o| o.player.name.as_str()).collect();
+            here.sort_unstable();
+            here.dedup();
+            format!("address {ip}, players there now: {here:?}")
+        };
+        match self.flood.count(who, kind, shown) {
+            Verdict::Serve => Ok(()),
+            Verdict::Refuse(why) | Verdict::Kick(why) => Err(why),
+        }
     }
 
     /// Whether a connected player has this address.
@@ -119,6 +148,9 @@ impl Lobby {
     }
 
     pub async fn serve(self: Arc<Self>, stream: TcpStream, ip: IpAddr) {
+        if let Err(why) = self.count_address(Who::Address(ip), ip, Kind::Connect) {
+            return log!("lobby: refused: {why}");
+        }
         let conn = 0xD300_0000_0000 + self.connections.fetch_add(1, Ordering::Relaxed);
         let _ = stream.set_nodelay(true);
         let (mut rd, mut wr) = stream.into_split();
@@ -138,7 +170,7 @@ impl Lobby {
         let writer = tokio::spawn(write_loop(wr, d.from_server.clone(), queue));
         let who = Caller { conn, id: player.id };
         let why = tokio::select! {
-            why = self.read_loop(&mut rd, &d.from_client, who, &player, &out) => why,
+            why = self.read_loop(&mut rd, &d.from_client, who, &player, ip, &out) => why,
             _ = out.closed() => "the connection could not be written to".into(),
         };
         writer.abort();
@@ -203,6 +235,7 @@ impl Lobby {
         keys: &Keys,
         who: Caller,
         player: &Player,
+        ip: IpAddr,
         out: &mpsc::Sender<Out>,
     ) -> String {
         loop {
@@ -210,6 +243,11 @@ impl Lobby {
                 Err(_) => return "idle".into(),
                 Ok(Err(e)) => return e,
                 Ok(Ok(None)) => {
+                    match self.count(player, ip, Kind::KeepAlive) {
+                        Ok(()) => {}
+                        Err((_, true)) => return "kicked for flooding".into(),
+                        Err((_, false)) => continue,
+                    }
                     if out.send(Out::KeepAlive).await.is_err() {
                         return "closed".into();
                     }
@@ -217,11 +255,28 @@ impl Lobby {
                 }
                 Ok(Ok(Some(f))) => f,
             };
-            if f[5] != channel::MSG_SEALED {
+            let sealed = f[5] == channel::MSG_SEALED;
+            let opened = if sealed { channel::open(keys, &f) } else { None };
+            let kind = match &opened {
+                Some((channel::INNER_TASK, p)) if p.len() >= 3 && p[1] == wire::T_U8 => Kind::Task(p[0], p[2]),
+                _ => Kind::OtherMessage,
+            };
+            match self.count(player, ip, kind) {
+                Ok(()) => {}
+                Err((_, true)) => return "kicked for flooding".into(),
+                // (every task gets an answer, see below)
+                Err((_, false)) => {
+                    if matches!(opened, Some((channel::INNER_TASK, _))) && out.send(Out::Sealed(channel::INNER_REPLY, wire::fail())).await.is_err() {
+                        return "closed".into();
+                    }
+                    continue;
+                }
+            }
+            if !sealed {
                 log!("lobby: {}: clear message {:#x} ignored", player.name, f[5]);
                 continue;
             }
-            let Some((inner, p)) = channel::open(keys, &f) else { return "a message failed its check".into() };
+            let Some((inner, p)) = opened else { return "a message failed its check".into() };
             if inner != channel::INNER_TASK {
                 log!("lobby: {}: inner message {inner:#x} ignored", player.name);
                 continue;
@@ -397,7 +452,7 @@ mod tests {
     /// Plays the game's side of the handshake, then asks for the server time.
     #[tokio::test]
     async fn a_client_connects() {
-        let lobby = Arc::new(Lobby::new(Store::in_memory().unwrap()));
+        let lobby = Arc::new(Lobby::new(Store::in_memory().unwrap(), Mode::Enforce));
         let t = lobby.tickets.issue(Player { uid: String::new(), id: 5, name: "Deckard".into() }).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -442,6 +497,17 @@ mod tests {
             assert!(r.u32().unwrap() > 1_700_000_000);
             assert_eq!(lobby.friends(&[(5, "Deckard".into())]), "0000000000000005 0 Deckard\n");
             assert_eq!(lobby.accounts(), HashSet::from([0]));
+            // A burst over the budget: each task still gets an answer, the ones too many a refusal.
+            for i in 0..400 {
+                c.write_all(&channel::seal(&d.from_client, 2 + i, channel::INNER_TASK, &[12, wire::T_U8, 6, 0])).await.unwrap();
+            }
+            let mut refused = 0;
+            for _ in 0..400 {
+                let (_, p) = channel::open(&d.from_server, &read_frame(&mut c).await.unwrap().unwrap()).unwrap();
+                let mut r = Reader::new(&p);
+                refused += (r.u64().is_some() && r.u32() == Some(1)) as usize;
+            }
+            assert!((50..=101).contains(&refused), "{refused}");
             lobby.expel(0);
             assert!(read_frame(&mut c).await.is_err());
             assert_eq!(lobby.tickets.find(&t), None);

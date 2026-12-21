@@ -55,6 +55,10 @@ Games are hosted by the players themselves, over UDP 3074 (another port if it is
 To list a server that is open to the internet at a Beholder, set `D3MP_BEHOLDER` (its URL), `D3MP_NAME` and, if you like,
 `D3MP_REGION` in the server's environment.
 
+A player who keeps flooding the server with requests (over 10 a second, after 300 at once, for 30 seconds) is written to
+its log. With `D3MP_FLOOD=enforce` in its environment the server also refuses what is too much and kicks the player, for
+10 minutes, then an hour, then a day; `off` turns the counting off.
+
 ### Leaderboards and heroes
 
 The server keeps Greater Rift scores, and the heroes players upload, in `diablo3mp.db` (SQLite) in the data folder. This

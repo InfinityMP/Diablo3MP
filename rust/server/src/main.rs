@@ -16,6 +16,9 @@
 //!   D3MP_STATS_PORT        the port, on 127.0.0.1 only
 //!   D3MP_STATS_TOKEN_FILE  a file with the token it must send
 //!
+//! Players who keep flooding it with requests (over 10 a second, after 300 at once, for 30 seconds):
+//!   D3MP_FLOOD     watch (the default) only writes them to the log, enforce kicks them, off does not count
+//!
 //! export prints what a website shows (leaderboards and heroes) as JSON, also while the server runs.
 
 mod announce;
@@ -28,6 +31,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use demonware::flood::{Kind, Mode, Who};
 use demonware::lobby::Lobby;
 use demonware::store::Store;
 use demonware::{auth, export, log, nat};
@@ -162,15 +166,52 @@ async fn request(s: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) -> Result<
     Ok((head.split_whitespace().take(2).collect::<Vec<_>>().join(" "), token, body))
 }
 
-async fn admit(body: &[u8], lobby: &Lobby, identity: Arc<Identity>) -> Result<String, String> {
-    let r = auth::parse(body)?;
-    let who = auth::carried(&r.token).ok_or("no identity token")?;
-    let p = tokio::task::spawn_blocking(move || identity.player(&who)).await.map_err(|e| e.to_string())??;
-    log!("sign-in: {}", p.name);
-    Ok(auth::admit(&r, p, &lobby.tickets).ok_or("too many players")?)
+/// Why a request gets no answer: its status, and the reason for the log and the player.
+type Refused = (&'static str, String);
+
+fn forbidden(why: impl ToString) -> Refused {
+    ("403 Forbidden", why.to_string())
 }
 
-async fn sign_in(stream: TcpStream, tls: TlsAcceptor, lobby: &Lobby, identity: Arc<Identity>) -> Result<(), Error> {
+fn too_many(why: String) -> Refused {
+    ("429 Too Many Requests", why)
+}
+
+/// The friends of a player, for the mod.
+async fn friends(token: &str, ip: IpAddr, lobby: &Lobby, identity: Arc<Identity>) -> Result<String, Refused> {
+    let proven = match auth::carried(token) {
+        Some(who) => {
+            let (i, w) = (identity.clone(), who.clone());
+            tokio::task::spawn_blocking(move || i.player(&w)).await.map_err(forbidden)?.map(|p| (who, p))
+        }
+        None => Err("no identity token".into()),
+    };
+    match proven {
+        Ok((who, player)) => {
+            lobby.count(&player, ip, Kind::Friends).map_err(|(why, _)| too_many(why))?;
+            let list = tokio::task::spawn_blocking(move || identity.friends(&who)).await.map_err(forbidden)?;
+            Ok(lobby.friends(&list.map_err(forbidden)?))
+        }
+        Err(why) => {
+            lobby.count_address(Who::Address(ip), ip, Kind::Friends).map_err(too_many)?;
+            Err(forbidden(why))
+        }
+    }
+}
+
+async fn admit(body: &[u8], ip: IpAddr, lobby: &Lobby, identity: Arc<Identity>) -> Result<String, Refused> {
+    lobby.count_address(Who::Address(ip), ip, Kind::SignIn).map_err(too_many)?;
+    let r = auth::parse(body).map_err(forbidden)?;
+    let who = auth::carried(&r.token).ok_or_else(|| forbidden("no identity token"))?;
+    let p = tokio::task::spawn_blocking(move || identity.player(&who)).await.map_err(forbidden)?.map_err(forbidden)?;
+    if let Some(why) = lobby.flood.timed_out(Who::Player(p.id)) {
+        return Err(too_many(format!("{}: {why}", p.name)));
+    }
+    log!("sign-in: {}", p.name);
+    Ok(auth::admit(&r, p, &lobby.tickets).ok_or_else(|| forbidden("too many players"))?)
+}
+
+async fn sign_in(stream: TcpStream, ip: IpAddr, tls: TlsAcceptor, lobby: &Lobby, identity: Arc<Identity>) -> Result<(), Error> {
     let mut s = match tls.accept(stream).await {
         Ok(s) => s,
         // (a launcher or starter only looked whether the server is there)
@@ -178,27 +219,21 @@ async fn sign_in(stream: TcpStream, tls: TlsAcceptor, lobby: &Lobby, identity: A
         Err(e) => return Err(e.into()),
     };
     let (what, token, body) = request(&mut s).await?;
-    let reply = if what == "GET /friends" {
-        let list = match auth::carried(&token) {
-            Some(who) => tokio::task::spawn_blocking(move || identity.friends(&who)).await?,
-            None => Err("no identity token".into()),
-        };
-        list.map(|l| lobby.friends(&l)).map_err(|why| {
-            log!("friends: refused: {why}");
-            "403 Forbidden"
-        })
-    } else if what != "POST /auth/" {
-        log!("sign-in: {what:?} not served");
-        Err("404 Not Found")
-    } else {
-        admit(&body, lobby, identity).await.map_err(|why| {
-            log!("sign-in: refused: {why}");
-            "403 Forbidden"
-        })
+    let (part, reply) = match what.as_str() {
+        "GET /friends" => ("friends", friends(&token, ip, lobby, identity).await),
+        "POST /auth/" => ("sign-in", admit(&body, ip, lobby, identity).await),
+        _ => {
+            let counted = lobby.count_address(Who::Address(ip), ip, Kind::OtherHttp).map_err(too_many);
+            ("sign-in", counted.and(Err(("404 Not Found", format!("{what:?} not served")))))
+        }
     };
     let (status, body) = match reply {
         Ok(b) => ("200 OK", b),
-        Err(status) => (status, String::new()),
+        Err((status, why)) => {
+            log!("{part}: refused: {why}");
+            // (only a flood's reason is the player's to know)
+            (status, if status.starts_with("429") { serde_json::json!({ "error": why }).to_string() } else { String::new() })
+        }
     };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -230,7 +265,11 @@ async fn main() -> Result<(), Error> {
     let bind = if only_local { ip } else { Ipv4Addr::UNSPECIFIED };
     let data = args.next().unwrap_or_else(|| "diablo3mp-data".into());
     let tls = TlsAcceptor::from(Arc::new(certificate(Path::new(&data))?));
-    let lobby = Arc::new(Lobby::new(Store::open(&Path::new(&data).join(DATABASE))?));
+    let flood: Mode = match std::env::var("D3MP_FLOOD").ok().filter(|v| !v.is_empty()) {
+        Some(v) => v.parse().map_err(|e| format!("D3MP_FLOOD: {e}"))?,
+        None => Mode::default(),
+    };
+    let lobby = Arc::new(Lobby::new(Store::open(&Path::new(&data).join(DATABASE))?, flood));
     let open = Open::default();
     let sign_ins = TcpListener::bind((bind, AUTH_PORT)).await?;
     let lobbies = TcpListener::bind((bind, LOBBY_PORT)).await?;
@@ -245,6 +284,15 @@ async fn main() -> Result<(), Error> {
     log!("Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow");
     let who = if only_local { "local players only" } else { "open to the internet" };
     log!("Diablo3MP server {} on {host} ({ip}): sign-in {AUTH_PORT}, lobby {LOBBY_PORT}, {who}", env!("CARGO_PKG_VERSION"));
+
+    log!("players who flood the server: {}", format!("{flood:?}").to_lowercase());
+    let l = lobby.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            l.flood.sweep();
+        }
+    });
 
     let (i, l) = (identity.clone(), lobby.clone());
     std::thread::spawn(move || i.watch(&l));
@@ -266,7 +314,7 @@ async fn main() -> Result<(), Error> {
                 let (tls, lobby, identity) = (tls.clone(), lobby.clone(), identity.clone());
                 tokio::spawn(async move {
                     let _counted = counted;
-                    match tokio::time::timeout(Duration::from_secs(20), sign_in(s, tls, &lobby, identity)).await {
+                    match tokio::time::timeout(Duration::from_secs(20), sign_in(s, from.ip(), tls, &lobby, identity)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => log!("sign-in: {e}"),
                         Err(_) => log!("sign-in: took too long"),

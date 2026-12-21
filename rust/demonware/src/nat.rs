@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 
+use crate::flood::{Kind, Who};
 use crate::lobby::Lobby;
 use crate::log;
 
@@ -99,6 +100,13 @@ pub async fn serve(socket: UdpSocket, own: SocketAddrV4, lobby: &Lobby) {
             }
             if relaying.insert(from, to) != Some(to) {
                 log!("nat: relaying for a player");
+            }
+        } else {
+            // (relayed packets are the game's own traffic, not requests: they have their budget)
+            let kind = if r[0] == 0x0B { Kind::Introduction } else { Kind::Probe };
+            let ip = IpAddr::from(*from.ip());
+            if lobby.count_address(Who::Udp(ip), ip, kind).is_err() {
+                continue;
             }
         }
         if r[0] == 0x0B {

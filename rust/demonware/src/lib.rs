@@ -5,6 +5,7 @@ pub mod auth;
 mod channel;
 pub mod export;
 mod files;
+pub mod flood;
 mod games;
 mod lobbies;
 pub mod lobby;

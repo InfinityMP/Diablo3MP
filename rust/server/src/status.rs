@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn only_with_the_token() {
         let file = std::env::temp_dir().join(format!("d3mp-status-{}.db", std::process::id()));
-        let lobby = Lobby::new(demonware::store::Store::open(&file).unwrap());
+        let lobby = Lobby::new(demonware::store::Store::open(&file).unwrap(), Default::default());
         let s = Status { port: 0, token: "0123456789abcdef".into() };
         let ask = |what, token| s.answer(what, token, &lobby);
         for wrong in ["", "0123456789abcdeF", "0123456789abcdef0"] {
