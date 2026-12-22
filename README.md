@@ -74,7 +74,12 @@ back every 12 seasons); seasons 1 to 3 have no Season Journey rewards.
 A running server takes a change at once; players get it when their game next connects. Season numbers only go up: a
 save remembers the last season it saw, and one that sees a lower number can refuse every new seasonal hero until it is
 deleted. `start` refuses a number that is not higher. `reset` is for starting over, when every player starts a new save:
-it also forgets every hero and account players uploaded. A new server starts at season 37, from 2020 to 2036.
+it also forgets every hero and account save players uploaded. A new server starts at season 37, from 2020 to 2036.
+
+Weekends have bonuses, as Blizzard ran them: +100% experience every weekend (Friday 00:00 to Monday 00:00 UTC), and
++100% legendary and gold find as well on the last weekend of each month (the one starting on its last Friday). The game
+shows them under Community Events. It takes them, like the season, when it connects: a player who stays connected from
+a weekday into the weekend gets the bonuses when they next connect.
 
 ### Leaderboards and heroes
 

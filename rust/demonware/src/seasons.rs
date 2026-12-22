@@ -139,6 +139,12 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 
+/// The (year, month) of a day counted from 1970-01-01.
+pub fn civil_month(days: i64) -> (i64, u32) {
+    let (y, m, _) = civil(days);
+    (y, m)
+}
+
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);

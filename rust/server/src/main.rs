@@ -265,7 +265,7 @@ fn season_command(store: &Store, what: Option<&str>, number: Option<&str>) -> Re
             let n: u32 = n.parse().map_err(|_| format!("not a season number: {n}"))?;
             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
             store.reset_seasons(n, at)?;
-            println!("Started over at season {n}: players' uploaded heroes and accounts are gone, and their saves must be new.");
+            println!("Started over at season {n}: the heroes and account saves players uploaded are gone (their sign-ins stay), and their saves must be new.");
         }
         _ => return Err(USAGE.into()),
     }

@@ -200,8 +200,8 @@ impl Store {
         done.map(|_| s).map_err(|e| e.to_string())
     }
 
-    /// Starts over at season `number`, now: every season is forgotten, and so is every hero and account players
-    /// uploaded. Only for a server whose players all start with new saves: a save that has seen a higher season can
+    /// Starts over at season `number`, now: every season is forgotten, and so is every hero and account save players
+    /// uploaded (not who they are: the players table). Only for a server whose players all start with new saves: a save that has seen a higher season can
     /// refuse new seasonal heroes (see seasons.rs). Leaderboard scores are kept under their seasons' numbers.
     pub fn reset_seasons(&self, number: u32, at: i64) -> Result<Season> {
         let s = Season { number, start: at, end: seasons::add_months(at, seasons::LENGTH_MONTHS) };
