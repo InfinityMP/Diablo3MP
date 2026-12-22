@@ -59,6 +59,23 @@ A player who keeps flooding the server with requests (over 10 a second, after 30
 its log. With `D3MP_FLOOD=enforce` in its environment the server also refuses what is too much and kicks the player, for
 10 minutes, then an hour, then a day; `off` turns the counting off.
 
+### Seasons
+
+Seasons run as in the original game: 3 months each, then 7 days with "Season ended", then the next one starts by
+itself. The server only tells the game the season's number and dates (and, from season 14, its theme, as the original's);
+the game does the rest, from its own data: when a season ends, seasonal heroes become regular ones, and the Season
+Journey, conquests and rewards of the new number appear. The game's data has them for every season from 4 on (they come
+back every 12 seasons); seasons 1 to 3 have no Season Journey rewards.
+
+    diablo3mp-server seasons <data folder>                   lists them
+    diablo3mp-server seasons <data folder> start <number>    starts that season now, ending the one running
+    diablo3mp-server seasons <data folder> reset <number>    starts over at that season (see below)
+
+A running server takes a change at once; players get it when their game next connects. Season numbers only go up: a
+save remembers the last season it saw, and one that sees a lower number can refuse every new seasonal hero until it is
+deleted. `start` refuses a number that is not higher. `reset` is for starting over, when every player starts a new save:
+it also forgets every hero and account players uploaded. A new server starts at season 37, from 2020 to 2036.
+
 ### Leaderboards and heroes
 
 The server keeps Greater Rift scores, and the heroes players upload, in `diablo3mp.db` (SQLite) in the data folder. This

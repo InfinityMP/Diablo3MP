@@ -1,5 +1,6 @@
 //! diablo3mp-server <address or name players reach it on> <Identity Provider's URL> [data folder]
 //! diablo3mp-server export <data folder>
+//! diablo3mp-server seasons <data folder> [start <number> | reset <number>]
 //!
 //! TCP 8460 sign-in (TLS), TCP 8461 lobby, UDP 8461 NAT check. It makes its own certificate authority in the data folder
 //! the first time; players need its ca.pem. Scores and heroes are kept in its diablo3mp.db.
@@ -34,7 +35,7 @@ use std::time::Duration;
 use demonware::flood::{Kind, Mode, Who};
 use demonware::lobby::Lobby;
 use demonware::store::Store;
-use demonware::{auth, export, log, nat};
+use demonware::{auth, export, log, nat, seasons};
 use identity::Identity;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -245,6 +246,43 @@ async fn sign_in(stream: TcpStream, ip: IpAddr, tls: TlsAcceptor, lobby: &Lobby,
     Ok(())
 }
 
+const USAGE: &str = "usage: diablo3mp-server <address or name players reach it on> <Identity Provider's URL> [data folder]
+       diablo3mp-server export <data folder>
+       diablo3mp-server seasons <data folder> [start <number> | reset <number>]";
+
+/// Lists the seasons; `start <number>` starts that one now (and ends the one running). A running server takes it at
+/// once: players get it when their game next connects.
+fn season_command(store: &Store, what: Option<&str>, number: Option<&str>) -> Result<(), Error> {
+    match (what, number) {
+        (None, _) => {}
+        (Some("start"), Some(n)) => {
+            let n: u32 = n.parse().map_err(|_| format!("not a season number: {n}"))?;
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+            store.start_season(n, at)?;
+        }
+        // (going down is only for starting over: see Store::reset_seasons)
+        (Some("reset"), Some(n)) => {
+            let n: u32 = n.parse().map_err(|_| format!("not a season number: {n}"))?;
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+            store.reset_seasons(n, at)?;
+            println!("Started over at season {n}: players' uploaded heroes and accounts are gone, and their saves must be new.");
+        }
+        _ => return Err(USAGE.into()),
+    }
+    let (list, now) = seasons::current(store)?;
+    for s in &list {
+        let theme = if s.theme().is_empty() { "no theme".into() } else { s.theme().join(" + ") };
+        let state = match s {
+            s if *s == now.season && now.running => "  <- running",
+            s if *s == now.season => "  <- ended",
+            s if s.start > now.season.start => "  <- next",
+            _ => "",
+        };
+        println!("season {:>3}  {}  to  {}  {theme}{state}", s.number, seasons::plain(s.start), seasons::plain(s.end));
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
@@ -257,8 +295,15 @@ async fn main() -> Result<(), Error> {
             println!("{}", export::export(&Store::open(&file)?)?);
             return Ok(());
         }
+        (Some(what), Some(data)) if what == "seasons" => {
+            let file = Path::new(&data).join(DATABASE);
+            if !file.exists() {
+                return Err(format!("{} does not exist", file.display()).into());
+            }
+            return season_command(&Store::open(&file)?, args.next().as_deref(), args.next().as_deref());
+        }
         (Some(host), Some(url)) if url.starts_with("http") => (host.to_ascii_lowercase(), url),
-        _ => return Err("usage: diablo3mp-server <address or name players reach it on> <Identity Provider's URL> [data folder]".into()),
+        _ => return Err(USAGE.into()),
     };
     let ip = address(&host)?;
     let only_local = local(ip.into());

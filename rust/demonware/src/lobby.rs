@@ -309,13 +309,14 @@ impl Lobby {
             (6, 14) => send_message(&s, player, &mut r.args),
             (10, 21) => {
                 let name = r.args.string().and_then(|_| r.args.string()).unwrap_or_default();
-                match files::get(&name) {
-                    Some(text) => {
+                match files::get(&name, &self.store) {
+                    Ok(Some(text)) => {
                         let mut w = Writer::default();
                         w.blob(text.as_bytes());
                         (wire::rows(task, 1, &w), format!("file {name}"))
                     }
-                    None => (wire::empty(task), format!("file {:?}: none", name.chars().take(64).collect::<String>())),
+                    Ok(None) => (wire::empty(task), format!("file {:?}: none", name.chars().take(64).collect::<String>())),
+                    Err(e) => (wire::empty(task), format!("file {name}: {e}")),
                 }
             }
             (12, 6) => {

@@ -8,9 +8,9 @@
 //!   1 season challenges; 2 to 8 Greater Rifts alone, by class; 10 to 12 with 2 to 4 players; 13 alone, any class;
 //!   41 to 82 alone, by class and item set; from 101 conquests
 
-use crate::files::SEASON;
 use crate::lobby::MAX_IDS;
 use crate::log;
+use crate::seasons;
 use crate::store::{now, Score, Store};
 use crate::wire::{self, Reader, Writer};
 
@@ -22,8 +22,13 @@ const MAX_FILE: usize = 768 << 10;
 /// In the answer for several boards: no row there.
 const NO_ROW: u32 = 1;
 
-fn season(board: u32) -> u32 {
-    if board / 100_000 % 2 == SEASON % 2 { SEASON } else { SEASON - 1 }
+/// The season a board is of: the current one (the latest that has started), or the one before.
+fn season(board: u32, current: u32) -> u32 {
+    if board / 100_000 % 2 == current % 2 { current } else { current.saturating_sub(1) }
+}
+
+fn current_season(store: &Store) -> rusqlite::Result<u32> {
+    seasons::current(store).map(|(_, now)| now.season.number)
 }
 
 fn row(w: &mut Writer, s: &Score) {
@@ -41,17 +46,21 @@ fn answer(task: u8, rows: &[Score], what: String) -> Reply {
 
 /// None: the request cannot be read.
 fn read(store: &Store, task: u8, r: &mut Reader) -> Option<rusqlite::Result<Reply>> {
+    let current = match current_season(store) {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
     Some(match task {
         // By rank: board, first rank, how many
         4 => {
             let (board, first, count) = (r.u32()?, r.u64()?, r.u32()?.min(MAX_ROWS));
-            store.range(season(board), board, first, count).map(|s| answer(task, &s, format!("board {board} from {first}")))
+            store.range(season(board, current), board, first, count).map(|s| answer(task, &s, format!("board {board} from {first}")))
         }
         // Around a player: board, player, how many
         5 => {
             let (board, account, count) = (r.u32()?, r.u64()?, r.u32()?.min(MAX_ROWS));
-            let around = store.of(season(board), board, account).and_then(|own| match own {
-                Some(own) => store.range(season(board), board, own.rank.saturating_sub(count as u64 / 2).max(1), count),
+            let around = store.of(season(board, current), board, account).and_then(|own| match own {
+                Some(own) => store.range(season(board, current), board, own.rank.saturating_sub(count as u64 / 2).max(1), count),
                 None => Ok(Vec::new()),
             });
             around.map(|s| answer(task, &s, format!("board {board} around a player")))
@@ -60,7 +69,7 @@ fn read(store: &Store, task: u8, r: &mut Reader) -> Option<rusqlite::Result<Repl
         13 => {
             let (board, n) = (r.u32()?, r.u32()? as usize);
             let ids = r.u64_list(n.min(MAX_IDS));
-            let found: rusqlite::Result<Vec<_>> = ids.iter().map(|id| store.of(season(board), board, *id)).collect();
+            let found: rusqlite::Result<Vec<_>> = ids.iter().map(|id| store.of(season(board, current), board, *id)).collect();
             found.map(|s| {
                 let mut s: Vec<Score> = s.into_iter().flatten().collect();
                 s.sort_by_key(|s| s.rank);
@@ -76,7 +85,7 @@ fn read(store: &Store, task: u8, r: &mut Reader) -> Option<rusqlite::Result<Repl
             let (mut w, mut found) = (Writer::default(), 0);
             for board in &boards {
                 w.u32(*board);
-                match store.of(season(*board), *board, id) {
+                match store.of(season(*board, current), *board, id) {
                     Ok(Some(s)) => {
                         w.u32(0);
                         row(&mut w, &s);
@@ -94,6 +103,10 @@ fn read(store: &Store, task: u8, r: &mut Reader) -> Option<rusqlite::Result<Repl
 
 /// Rows, one after another: board, player, how to keep it (4: the best), rating, packed score, when, details.
 fn write(store: &Store, me: u64, r: &mut Reader) -> Option<rusqlite::Result<Reply>> {
+    let current = match current_season(store) {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
     let (mut rows, mut best) = (Vec::new(), Vec::new());
     while r.peek() == Some(wire::T_U32) && rows.len() < MAX_WRITES {
         let (board, account, _) = (r.u32()?, r.u64()?, r.u8()?);
@@ -108,7 +121,7 @@ fn write(store: &Store, me: u64, r: &mut Reader) -> Option<rusqlite::Result<Repl
         return None;
     }
     for (board, s) in &rows {
-        match store.write(season(*board), *board, s) {
+        match store.write(season(*board, current), *board, s) {
             Ok(true) => best.push(*board),
             Ok(false) => {}
             Err(e) => return Some(Err(e)),

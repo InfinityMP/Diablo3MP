@@ -11,7 +11,7 @@ use std::io::Read;
 
 use serde_json::{json, Value};
 
-use crate::files::SEASON;
+use crate::seasons;
 use crate::store::{now, Score, Store};
 
 const TOP: u32 = 100;
@@ -269,9 +269,18 @@ pub fn export(store: &Store) -> rusqlite::Result<Value> {
     }
     players.sort_by(|a, b| a.0.cmp(&b.0));
 
+    // (read as they are: planning the next season is the running server's)
+    let list = Some(store.seasons()?).filter(|l| !l.is_empty()).unwrap_or(vec![seasons::FIRST]);
+    let current = seasons::now_in(&list, now());
+    let shown = |s: &seasons::Season| json!({
+        "number": s.number, "start": s.start, "end": s.end, "theme": s.theme(),
+        "running": s.start <= now() && now() < s.end,
+    });
+
     let mut boards = Vec::new();
     // (this season and the last, which are what the game shows)
-    for (season, number) in store.boards()?.into_iter().filter(|(season, _)| season + 1 >= SEASON) {
+    let season_now = current.season.number;
+    for (season, number) in store.boards()?.into_iter().filter(|(season, _)| *season == season_now || season + 1 == season_now) {
         let Some((id, mut b)) = board(number) else { continue };
         let rows: Vec<Value> = store.range(season, number, 1, TOP)?.iter().map(|s| row(s, &names)).collect();
         (b["id"], b["season"], b["rows"]) = (id.into(), season.into(), rows.into());
@@ -283,7 +292,9 @@ pub fn export(store: &Store) -> rusqlite::Result<Value> {
         "format": 1,
         // (when it was made; a job that tells changes leaves it out)
         "at": now(),
-        "season": SEASON,
+        "season": season_now,
+        // (the latest three, newest first: the one before, the latest started, the next if planned)
+        "seasons": list.iter().rev().take(3).map(shown).collect::<Vec<_>>(),
         "players": players,
         "boards": boards,
         "leftOut": {"players": players_out, "boards": boards_out},

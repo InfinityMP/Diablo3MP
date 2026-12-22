@@ -10,6 +10,7 @@ mod games;
 mod lobbies;
 pub mod lobby;
 pub mod nat;
+pub mod seasons;
 mod stats;
 pub mod store;
 pub mod ticket;

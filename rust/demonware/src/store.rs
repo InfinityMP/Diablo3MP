@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Result, Row};
 
+use crate::seasons::{self, Season};
+
 const MAX_FILES: i64 = 40;
 
 pub struct Store(Mutex<Connection>);
@@ -74,7 +76,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS files(
                  account INTEGER NOT NULL, name TEXT NOT NULL, data BLOB NOT NULL, written INTEGER NOT NULL,
                  PRIMARY KEY(account, name));
-             CREATE TABLE IF NOT EXISTS counters(id INTEGER PRIMARY KEY, total INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS counters(id INTEGER PRIMARY KEY, total INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS seasons(
+                 number INTEGER PRIMARY KEY, start INTEGER NOT NULL, end INTEGER NOT NULL);",
         )?;
         Ok(Store(Mutex::new(db)))
     }
@@ -159,6 +163,57 @@ impl Store {
         found.collect()
     }
 
+    /// Every season, oldest first.
+    pub fn seasons(&self) -> Result<Vec<Season>> {
+        let db = self.0.lock().unwrap();
+        let mut q = db.prepare_cached("SELECT number, start, end FROM seasons ORDER BY number")?;
+        let found = q.query_map([], |r| Ok(Season { number: r.get(0)?, start: r.get(1)?, end: r.get(2)? }))?;
+        found.collect()
+    }
+
+    /// Adds a season after the others (or does nothing if its number is there already).
+    pub fn add_season(&self, s: &Season) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO seasons SELECT ?1, ?2, ?3 WHERE ?1 > (SELECT coalesce(max(number), 0) FROM seasons)",
+            params![s.number, s.start, s.end],
+        )?;
+        Ok(())
+    }
+
+    /// Starts season `number` at `at`, for LENGTH_MONTHS: the season running then ends at once, and one only planned
+    /// is dropped. Err: `number` is not above every season that has started (numbers only go up: see seasons.rs).
+    pub fn start_season(&self, number: u32, at: i64) -> std::result::Result<Season, String> {
+        let mut db = self.0.lock().unwrap();
+        let t = db.transaction().map_err(|e| e.to_string())?;
+        let last: u32 = t
+            .query_row("SELECT coalesce(max(number), 0) FROM seasons WHERE start <= ?1", [at], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if number <= last {
+            return Err(format!("season {number} cannot start: season {last} has been played, and numbers only go up"));
+        }
+        let s = Season { number, start: at, end: seasons::add_months(at, seasons::LENGTH_MONTHS) };
+        let done = t
+            .execute("DELETE FROM seasons WHERE start > ?1", [at])
+            .and_then(|_| t.execute("UPDATE seasons SET end = ?1 WHERE end > ?1", [at]))
+            .and_then(|_| t.execute("INSERT INTO seasons VALUES(?1, ?2, ?3)", params![s.number, s.start, s.end]))
+            .and_then(|_| t.commit());
+        done.map(|_| s).map_err(|e| e.to_string())
+    }
+
+    /// Starts over at season `number`, now: every season is forgotten, and so is every hero and account players
+    /// uploaded. Only for a server whose players all start with new saves: a save that has seen a higher season can
+    /// refuse new seasonal heroes (see seasons.rs). Leaderboard scores are kept under their seasons' numbers.
+    pub fn reset_seasons(&self, number: u32, at: i64) -> Result<Season> {
+        let s = Season { number, start: at, end: seasons::add_months(at, seasons::LENGTH_MONTHS) };
+        let mut db = self.0.lock().unwrap();
+        let t = db.transaction()?;
+        t.execute("DELETE FROM seasons", [])?;
+        t.execute("DELETE FROM files", [])?;
+        t.execute("INSERT INTO seasons VALUES(?1, ?2, ?3)", params![s.number, s.start, s.end])?;
+        t.commit()?;
+        Ok(s)
+    }
+
     /// The game's own event counters.
     pub fn count(&self, id: u32, by: i64) -> Result<()> {
         self.0.lock().unwrap().execute(
@@ -203,5 +258,37 @@ mod tests {
         assert!(s.put(1, "hero-3", b"new").unwrap());
         assert!(s.put(2, "account", b"a").unwrap());
         assert_eq!(s.files().unwrap().len(), MAX_FILES as usize + 1);
+    }
+
+    #[test]
+    fn seasons_start_and_only_go_up() {
+        let s = Store::in_memory().unwrap();
+        let first = seasons::FIRST;
+        s.add_season(&first).unwrap();
+        s.add_season(&Season { number: 5, ..first }).unwrap();
+        s.add_season(&Season { number: 4, ..first }).unwrap(); // (below the last: left out)
+        assert_eq!(s.seasons().unwrap().iter().map(|s| s.number).collect::<Vec<_>>(), [37]);
+
+        // 37 runs until 2036: starting 38 now ends it now
+        let at = 1_797_944_000;
+        assert!(s.start_season(37, at).is_err());
+        assert!(s.start_season(1, at).is_err());
+        let new = s.start_season(38, at).unwrap();
+        assert_eq!((new.start, new.end), (at, seasons::add_months(at, 3)));
+        assert_eq!(s.seasons().unwrap(), [Season { end: at, ..first }, new]);
+
+        // in the break, a planned season is replaced by the one started
+        let after = new.next();
+        s.add_season(&after).unwrap();
+        let again = s.start_season(39, new.end + 86_400).unwrap();
+        let numbers: Vec<_> = s.seasons().unwrap().iter().map(|s| (s.number, s.start)).collect();
+        assert_eq!(numbers, [(37, first.start), (38, at), (39, again.start)]);
+
+        // starting over: only season 1, and no uploaded saves
+        s.put(1, "account", b"a").unwrap();
+        let one = s.reset_seasons(1, at).unwrap();
+        assert_eq!(s.seasons().unwrap(), [one]);
+        assert!(s.files().unwrap().is_empty());
+        assert!(s.start_season(2, at + 1).is_ok());
     }
 }
