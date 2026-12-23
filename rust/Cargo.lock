@@ -529,7 +529,7 @@ dependencies = [
 [[package]]
 name = "identity-token"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=486bd5d738c4949d3a72fe261e68bedfa511d091#486bd5d738c4949d3a72fe261e68bedfa511d091"
 dependencies = [
  "base64",
  "ed25519-dalek",

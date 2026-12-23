@@ -172,7 +172,10 @@ fn rank(query: u32, filters: &[u8], attrs: &[u8]) -> Result<u64, &'static str> {
     let same = |ai: usize, fi: usize, what| if a[ai].n == f[fi].n { Ok(()) } else { Err(what) };
     same(5, 5, "mode")?;
     same(9, 9, "difficulty")?;
-    same(7, 7, "version")?;
+    // 7 is not a version but the game's language, an index into its locale table (Diablo3Recomp hle/d3_voice.c): 2 enUS
+    // on a PC in English, 11 ptBR on a Switch in Portuguese. Players of different languages play together (they do by
+    // invitation), so it only orders the results: the same language first.
+    let language = u64::from(a[7].n != f[7].n) << 40;
     same(8, 8, "region")?;
     same(10, 10, "option")?;
     same(12, 11, "flag")?;
@@ -189,7 +192,7 @@ fn rank(query: u32, filters: &[u8], attrs: &[u8]) -> Result<u64, &'static str> {
     if query == 1 {
         same(2, 4, "quest")?;
     }
-    Ok(a[0].n.abs_diff(f[0].n))
+    Ok(language | u64::from(a[0].n.abs_diff(f[0].n)))
 }
 
 #[cfg(test)]
@@ -200,16 +203,25 @@ mod tests {
     fn i32s(v: &[i32]) -> Vec<u8> {
         v.iter().flat_map(|n| std::iter::once(T_I32).chain(n.to_le_bytes())).collect()
     }
+    const EN_US: i32 = 2;
+    const PT_BR: i32 = 11;
+
     fn attrs(level: i32, difficulty: i32) -> Vec<u8> {
+        attrs_in(EN_US, level, difficulty)
+    }
+    fn attrs_in(language: i32, level: i32, difficulty: i32) -> Vec<u8> {
         let mut w = Writer(i32s(&[level, 3000, -1]));
         w.blob(&[0; 8]).blob(&[0; 16]);
-        w.raw(&i32s(&[2])).u32(3).raw(&i32s(&[1, 1, difficulty, 0, 0, 1]));
+        w.raw(&i32s(&[2])).u32(3).raw(&i32s(&[language, 1, difficulty, 0, 0, 1]));
         w.0
     }
     fn search(level: i32, difficulty: i32) -> Vec<u8> {
+        search_in(EN_US, level, difficulty)
+    }
+    fn search_in(language: i32, level: i32, difficulty: i32) -> Vec<u8> {
         let mut w = Writer::default();
         w.u32(2).u32(0).u32(20).raw(&i32s(&[level, level - 5, level + 5, 3000, -1, 2])).u32(1);
-        w.raw(&i32s(&[1, 1, difficulty, 0, 1]));
+        w.raw(&i32s(&[language, 1, difficulty, 0, 1]));
         w.0.push(0);
         w.0
     }
@@ -251,5 +263,41 @@ mod tests {
         games.left(1);
         assert_eq!(games.count(), 0);
         assert!(games.0.is_empty());
+    }
+
+    /// A Switch in Portuguese and a PC in English find each other's games (seen 2026-12-23: the console's attribute 7 was
+    /// 11, the PC's 2, and the search was refused); a game in the searcher's own language comes first.
+    #[test]
+    fn other_languages_match_own_first() {
+        let mut games = Games::default();
+        let host = |games: &mut Games, conn, id, language, level| {
+            let mut w = Writer::default();
+            w.blob(&[9; 67]).u32(0).u32(4).raw(&attrs_in(language, level, 4));
+            w.0.push(0);
+            let (reply, _) = games.task(Caller { conn, id }, CREATE, &mut Reader::new(&w.0));
+            let mut r = Reader::new(&reply);
+            (r.u64(), r.u32(), r.u8(), r.u32(), r.u32());
+            r.blob().unwrap().to_vec()
+        };
+        let console = host(&mut games, 1, 10, PT_BR, 70);
+        let guest = Caller { conn: 9, id: 90 };
+        let found = |games: &mut Games, language| {
+            let reply = games.task(guest, FIND, &mut Reader::new(&search_in(language, 70, 4))).0;
+            let mut r = Reader::new(&reply);
+            (r.u64(), r.u32(), r.u8());
+            let n = r.u32().unwrap();
+            // (the count again, then each row: the host's address, then the game's id)
+            let first = (n > 0).then(|| {
+                r.u32().unwrap();
+                r.blob().unwrap();
+                r.blob().unwrap().to_vec()
+            });
+            (n, first)
+        };
+        assert_eq!(found(&mut games, EN_US), (1, Some(console.clone())));
+        // A game in English, though two levels further, is offered first to a player in English, and the other way round.
+        let pc = host(&mut games, 2, 20, EN_US, 68);
+        assert_eq!(found(&mut games, EN_US), (2, Some(pc)));
+        assert_eq!(found(&mut games, PT_BR), (2, Some(console)));
     }
 }

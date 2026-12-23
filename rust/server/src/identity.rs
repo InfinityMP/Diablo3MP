@@ -12,6 +12,8 @@ use demonware::ticket::Player;
 use identity_token::{Claims, TokenError, Verifier};
 use serde_json::{json, Value};
 
+/// This game's id at the Identity Provider: a token for another game opens nothing here.
+const GAME: &str = "diablo3mp";
 const KEYS_EVERY: Duration = Duration::from_secs(30);
 /// The provider's own limit for one check.
 const MAX_CHECK: usize = 32;
@@ -65,7 +67,8 @@ impl Identity {
 
     fn check(&self, token: &str) -> Result<Claims, TokenError> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        self.keys.lock().unwrap().0.verify(token, Some(&self.endpoint), now)
+        // (a token that names no game, as the launcher's before games were named, is good here too)
+        self.keys.lock().unwrap().0.verify(token, Some(&self.endpoint), now)?.for_game(&[GAME])
     }
 
     /// The player a token proves. Blocks when its key is a new one.
@@ -171,7 +174,7 @@ fn friends(answer: &Value) -> Friends {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use identity_token::Issuer;
+    use identity_token::{Issuer, Subject};
 
     const URL: &str = "https://id.example.net";
     const HERE: &str = "https://192.168.1.5:8460";
@@ -201,6 +204,24 @@ mod tests {
             "made up".into(),
         ] {
             assert!(server.player(&who(bad, 0)).is_err());
+        }
+    }
+
+    /// A token another game's server or app was given does not open this one; one that names no game still does.
+    #[test]
+    fn only_this_games_tokens() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let i = issuer("A");
+        let server = Identity::new(URL, HERE.into());
+        server.keys.lock().unwrap().0 = i.verifier();
+        let who = Subject { sub: "ana", uid: UID, name: "Ana", aud: HERE, game: None, app: None };
+        let try_with = |s: Subject| server.player(&Carried { identity: i.issue(URL, &s, now), guest: 0 });
+        assert!(try_with(who).is_ok());
+        assert!(try_with(Subject { game: Some(GAME), ..who }).is_ok());
+        assert!(try_with(Subject { game: Some(GAME), app: Some("switch"), ..who }).is_ok());
+        for other in ["deluxekartmp", "Diablo3MP", ""] {
+            let e = try_with(Subject { game: Some(other), ..who }).unwrap_err();
+            assert_eq!(e, TokenError::WrongGame.to_string(), "{other}");
         }
     }
 

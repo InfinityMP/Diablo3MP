@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 base64 = "0.22"
 demonware = { path = "../demonware" }
 # Checks Infinity's identity tokens
-identity-token = { git = "https://github.com/InfinityMP/NobodyPlaysLonelyNow", rev = "5a996f66dffc038352562a42e7ff896ad9a71edd" }
+identity-token = { git = "https://github.com/InfinityMP/NobodyPlaysLonelyNow", rev = "486bd5d738c4949d3a72fe261e68bedfa511d091" }
 ring = "0.17"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 rustls-pemfile = "2"
