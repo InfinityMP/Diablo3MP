@@ -1,10 +1,12 @@
-# Every push tests and builds the mod for Windows x64 and Linux x86-64. A tag v<VERSION> also makes a DRAFT release with
+# Every push tests and builds the mod for Windows x64 and Linux x86-64, and the patch for the Switch. A tag v<VERSION> also
+# makes a DRAFT release with
 #   Diablo3MP-<version>.zip   what Infinity Launcher installs: the programs for both systems, in one zip
+#   nx-patch.zip              what the Infinity app for the Switch installs (nx/README.md)
 #   SHA256SUMS
 # A person publishes the draft.
 #
-# Repository variable it reads (none of them is a secret): D3MP_CA, the certificate authority of the server players sign
-# in to (its ca.pem, the certificate alone).
+# Repository variable it reads (it is no secret): D3MP_CA, the certificate authority of the server players sign in to (its
+# ca.pem, the certificate alone). Repository secret: NX_KEY, the key that signs nx-patch.zip. Only a tag's run gets it.
 name: Release
 on:
   push:
@@ -63,9 +65,35 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  switch:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and build the patch for the Switch
+        shell: pwsh
+        env:
+          CA: ${{ vars.D3MP_CA }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          KEY: ${{ github.ref_type == 'tag' && secrets.NX_KEY || '' }}
+        run: |
+          python -m pip install --quiet cryptography==44.0.3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Content "$env:RUNNER_TEMP/ca.pem" $env:CA
+          $sign = @()
+          if ($env:KEY) { Set-Content "$env:RUNNER_TEMP/nx.key" $env:KEY; $sign = '--key', "$env:RUNNER_TEMP/nx.key" }
+          elseif ($env:TAG) { throw 'a release needs the secret NX_KEY, to sign nx-patch.zip' }
+          python nx/build.py --authority "$env:RUNNER_TEMP/ca.pem" @sign
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx-patch
+          path: rust/target/nx/nx-patch.zip
+          if-no-files-found: error
+          compression-level: 0
+
   draft:
     if: github.ref_type == 'tag'
-    needs: package
+    needs: [package, switch]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -73,6 +101,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: package
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: nx-patch
           path: dist
       - name: Draft release
         env:
@@ -83,4 +115,4 @@ jobs:
           cd dist
           sha256sum *.zip > SHA256SUMS
           gh release create "$TAG" --draft --verify-tag --title "Diablo3MP ${TAG#v}" \
-            --notes "Diablo3MP ${TAG#v} for Windows and Linux: install and start it from Infinity Launcher, which signs you in with your Infinity account." *
+            --notes "Diablo3MP ${TAG#v} for Windows and Linux: install and start it from Infinity Launcher, which signs you in with your Infinity account. For the Nintendo Switch: nx-patch.zip, which the Infinity app on the console installs." *

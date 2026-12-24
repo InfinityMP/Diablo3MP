@@ -15,6 +15,7 @@ local/
 !.env.example
 *.key
 *.pem
+!nx/module/roots.pem
 *.p12
 *.pfx
 *.db
@@ -26,4 +27,5 @@ deploy/private/
 # Logs, builds
 *.log
 rust/target/
+__pycache__/
 dist/

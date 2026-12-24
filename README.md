@@ -16,6 +16,7 @@ https://discord.gg/ZQqmRuD4MJ
 | `rust/server` | the server program |
 | `rust/mod` | the mod: sockets, DNS, TLS, network state and account for the game |
 | `rust/starter` | sets the game up from the player's files, and starts it with the mod loaded |
+| `nx` | the patch that lets the game on a Nintendo Switch play on the same servers ([more](nx/README.md)) |
 
 ## Build
 
@@ -130,4 +131,4 @@ Without a server or an account, or when the server does not answer, the game sta
 
 ## License
 
-Server: AGPL-3.0. Mod and starter: GPL-2.0-or-later. See [NOTICE.md](NOTICE.md).
+Server: AGPL-3.0. Mod and starter: GPL-2.0-or-later. Switch patch: GPL-3.0-or-later. See [NOTICE.md](NOTICE.md).
