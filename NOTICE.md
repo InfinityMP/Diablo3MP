@@ -13,10 +13,9 @@ Diablo3MP, Copyright (C) 2026 anarqz and contributors.
   (GPL-2.0) and contain no code of the two above.
 - `rust/starter/src/achievements.rs` reads the game's archives as Diablo III Recomp's
   `source/tools/textures/d3_cpk_read.py` does (GPL-2.0), https://github.com/InfinityMP/Diablo3Recomp: a Rust port.
-- `nx/`: the patch for the Switch, GNU GPL-3.0-or-later (`nx/LICENSE`); its scripts are under what each says at its top.
-  `nx/module/start.s`, `nx/module/module.ld` and `nx/tools/elf2nso.py` come from
-  https://github.com/daurosk/oot-remake-multiplayer (GPL-3.0-or-later). `nx/module/bearssl/` is BearSSL 0.6, Copyright
-  (c) 2016 Thomas Pornin, https://www.bearssl.org (MIT, `nx/module/bearssl/LICENSE.txt`).
+- `nx/`: the patch for the Switch, GNU GPL-3.0-or-later (`nx/LICENSE`). It is built with `infinity-sdk/`, the Infinity SDK
+  (MIT, `infinity-sdk/LICENSE`), whose Switch kit contains BearSSL 0.6, Copyright (c) 2016 Thomas Pornin,
+  https://www.bearssl.org (MIT, `infinity-sdk/switch/src/bearssl/LICENSE.txt`).
 - Third-party Rust crates are under their own licenses; see `rust/Cargo.lock`.
 
 Diablo is a trademark of Blizzard Entertainment, Inc. This project is not affiliated with Blizzard Entertainment,

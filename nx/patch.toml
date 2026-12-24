@@ -1,0 +1,23 @@
+# The patch for the Switch, made with the Infinity SDK's kit (infinity-sdk/switch/README.md explains every setting).
+name = "Diablo3MP"
+version_file = "../VERSION"
+app = "diablo3mp"
+game_id = "01001B300B9BE000"
+files = "data:/"
+licence = "LICENSE"
+source = "https://github.com/anarqz/Diablo3MP"
+out = "../rust/target/nx"
+
+# Where players go who chose no other server. Its certificate authority is the server's own ca.pem: build with --authority.
+server = "https://diablo3mp.infinitymp.dev:8460"
+certificate_name = "diablo3mp.local"
+sign_in = "token"               # game.h makes the token
+
+[[route]]
+names = ["*.demonware.net"]
+tcp = { 443 = 0, 3074 = 1 }     # sign-in, lobby
+udp = { 3074 = 1 }              # what the player's router does, and players who can't reach each other
+
+[relay]
+mark = "D3R1"                   # as in rust/demonware/src/nat.rs
+port = 1

@@ -15,7 +15,6 @@ local/
 !.env.example
 *.key
 *.pem
-!nx/module/roots.pem
 *.p12
 *.pfx
 *.db

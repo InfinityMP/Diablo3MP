@@ -69,6 +69,11 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Test and build the patch for the Switch
         shell: pwsh
         env:
@@ -82,12 +87,12 @@ jobs:
           $sign = @()
           if ($env:KEY) { Set-Content "$env:RUNNER_TEMP/nx.key" $env:KEY; $sign = '--key', "$env:RUNNER_TEMP/nx.key" }
           elseif ($env:TAG) { throw 'a release needs the secret NX_KEY, to sign nx-patch.zip' }
-          python nx/build.py --authority "$env:RUNNER_TEMP/ca.pem" @sign
+          python infinity-sdk/switch/build.py make nx --authority "$env:RUNNER_TEMP/ca.pem" @sign
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         with:
           name: nx-patch
-          path: rust/target/nx/nx-patch.zip
+          path: rust/target/nx/diablo3mp/nx-patch.zip
           if-no-files-found: error
           compression-level: 0
 

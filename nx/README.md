@@ -8,7 +8,8 @@ this folder, and nothing here removes a game's copy protection.
 
 ## How it works
 
-The patch is one code module that the game loads beside its own (`exefs/subsdk4`). It has functions under the same names as
+The patch is made with the Switch kit of the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk/tree/main/switch), which is
+in `infinity-sdk/`. It is one code module that the game loads beside its own (`exefs/subsdk4`). It has functions under the same names as
 a few of the system's, so the game calls these instead:
 
 | What the game does | What the patch does |
@@ -22,26 +23,33 @@ It never writes to the console's memory or to the game's files, and changes noth
 the game it stays offline.
 
 The app leaves two small files for it: `romfs/infinity/login.txt`, a key that is good for playing only, and
-`romfs/infinity/server.txt`, the server that the player chose. Without the second one it uses the server in `nx.json`.
+`romfs/infinity/server.txt`, the server that the player chose. Without the second one it uses the server in `patch.toml`.
+
+What belongs to this game, and not to the kit, is here:
+
+| | |
+|---|---|
+| `patch.toml` | which names and ports lead to the server, and how players sign in |
+| `facts.toml` | numbers that tell this version of the game from any other, read from a copy of it with `build.py look` |
+| `game.h`, `game_test.h` | the token that its server reads, and a test of it |
 
 ## Build
 
-Python 3.11 with `pip install cryptography`, and LLVM with `clang` and `ld.lld` (the one inside Visual Studio will do):
+Python 3.11 with `pip install cryptography`, and LLVM with `clang`, `ld.lld` and `llvm-ar` (the one inside Visual Studio will do):
 
-    python nx/build.py --authority <the server's ca.pem>
+    git submodule update --init infinity-sdk
+    python infinity-sdk/switch/build.py make nx --authority <the server's ca.pem>
 
-It runs the tests (on Windows) and makes `rust/target/nx/nx-patch.zip`, with the version from `VERSION`. To put a build of your own on
-a console, sign it with a key of your own:
+It runs the tests (on Windows) and makes `rust/target/nx/diablo3mp/nx-patch.zip`, with the version from `VERSION`. With
+`--game <the ExeFS folder of your own copy>` it also checks that the game will use the patch as planned. To put a build of
+your own on a console, sign it with a key of your own:
 
-    python nx/tools/make_patch.py key my.key
-    python nx/tools/make_patch.py sign rust/target/nx/nx-patch.zip --key my.key
+    python infinity-sdk/switch/build.py key my.key
+    python infinity-sdk/switch/build.py sign rust/target/nx/diablo3mp/nx-patch.zip --key my.key
 
 Keep that key out of any repository. The app takes updates of a patch only from the key that signed the first one.
 
 ## Licence
 
-The patch is under the GNU GPL-3.0-or-later (`nx/LICENSE`), and the scripts under what each says at its top. `module/start.s`,
-`module/module.ld` and `tools/elf2nso.py` come from https://github.com/daurosk/oot-remake-multiplayer (GPL-3.0-or-later).
-`module/bearssl` is BearSSL 0.6 by Thomas Pornin (MIT).
-
-The files under `nx/module` and `nx/tools` are the same in every mod that has this patch, except for the game's own two headers.
+The files in this folder are under the GNU GPL-3.0-or-later (`LICENSE`). The Infinity SDK is MIT, and so is BearSSL, which it
+contains. The zip holds all three licences.
