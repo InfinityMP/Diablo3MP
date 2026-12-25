@@ -12,7 +12,7 @@ Diablo3MP, Copyright (C) 2026 anarqz and contributors.
 - `rust/mod/` and `rust/starter/`: GNU GPL-2.0-or-later (`rust/mod/LICENSE`). They are loaded into Diablo III Recomp
   (GPL-2.0) and contain no code of the two above.
 - `rust/starter/src/achievements.rs` reads the game's archives as Diablo III Recomp's
-  `source/tools/textures/d3_cpk_read.py` does (GPL-2.0), https://github.com/InfinityMP/Diablo3Recomp: a Rust port.
+  `source/tools/textures/d3_cpk_read.py` does (GPL-2.0), https://github.com/anarqz/Diablo3Recomp: a Rust port.
 - `nx/`: the patch for the Switch, GNU GPL-3.0-or-later (`nx/LICENSE`). It is built with `infinity-sdk/`, the Infinity SDK
   (MIT, `infinity-sdk/LICENSE`), whose Switch kit contains BearSSL 0.6, Copyright (c) 2016 Thomas Pornin,
   https://www.bearssl.org (MIT, `infinity-sdk/switch/src/bearssl/LICENSE.txt`).

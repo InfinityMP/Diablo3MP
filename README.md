@@ -100,7 +100,7 @@ them from your own game files, one per line (id, points, title, description, sep
 
 ## Play
 
-[Diablo3MP's build of Diablo III Recomp](https://github.com/InfinityMP/Diablo3Recomp) must be unpacked in a folder: it
+[Diablo3MP's build of Diablo III Recomp](https://github.com/anarqz/Diablo3Recomp) must be unpacked in a folder: it
 loads the mod (`D3_MOD`, `source/runtime/mod_api.h` there), which the original build does not. Keep the mod's files
 together: `diablo3mp.exe` and `diablo3mp_mod.dll` are for Windows, `diablo3mp` and `libdiablo3mp_mod.so` for Linux. Once,
 to unpack your own game files and build the game (about 20 minutes, 21 GB):
