@@ -1,5 +1,6 @@
 # Makes dist\Diablo3MP-<version>.zip, the mod for Windows and Linux as a launcher installs it. First, for each system:
 #   cargo build --release -p diablo3mp-mod -p diablo3mp-starter (in rust), and linux/build.sh
+#   in infinity-sdk: cargo build --release --locked -p infinity --no-default-features --features system-tls --target-dir ../rust/target
 #   pwsh package.ps1 -Ca <the server's ca.pem>
 param([Parameter(Mandatory)][string]$Ca)
 $ErrorActionPreference = 'Stop'
@@ -11,9 +12,14 @@ $programs = [ordered]@{
     'diablo3mp_mod.dll' = "$target/release/diablo3mp_mod.dll"
     'diablo3mp' = "$target/x86_64-unknown-linux-gnu/release/diablo3mp"
     'libdiablo3mp_mod.so' = "$target/x86_64-unknown-linux-gnu/release/libdiablo3mp_mod.so"
+    # the Infinity SDK (MIT), which the mod loads: the player's account, friends and passes
+    'infinity.dll' = "$target/release/infinity.dll"
+    'libinfinity.so' = "$target/x86_64-unknown-linux-gnu/release/libinfinity.so"
 }
 $info = [ordered]@{ id = 'diablo3mp'; name = 'Diablo3MP'; version = $version } | ConvertTo-Json -Compress
-$files = [ordered]@{ 'NOTICE.md' = "$PSScriptRoot/NOTICE.md"; 'LICENSE.txt' = "$PSScriptRoot/rust/mod/LICENSE"; 'ca.pem' = $Ca }
+$licences = "$target/INFINITY-LICENSES.txt"
+& "$PSScriptRoot/tools/sdk-licences.ps1" -Out $licences
+$files = [ordered]@{ 'NOTICE.md' = "$PSScriptRoot/NOTICE.md"; 'LICENSE.txt' = "$PSScriptRoot/rust/mod/LICENSE"; 'INFINITY-LICENSES.txt' = $licences; 'ca.pem' = $Ca }
 $zip = "$PSScriptRoot/dist/Diablo3MP-$version.zip"
 New-Item -ItemType Directory -Force "$PSScriptRoot/dist" | Out-Null
 if (Test-Path $zip) { Remove-Item $zip }

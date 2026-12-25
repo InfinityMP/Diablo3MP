@@ -22,6 +22,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true # (infinity-sdk: the library the mod loads)
       - run: bash linux/build.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -29,6 +31,7 @@ jobs:
           path: |
             rust/target/x86_64-unknown-linux-gnu/release/diablo3mp
             rust/target/x86_64-unknown-linux-gnu/release/libdiablo3mp_mod.so
+            rust/target/x86_64-unknown-linux-gnu/release/libinfinity.so
           if-no-files-found: error
 
   package:
@@ -36,6 +39,8 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true # (infinity-sdk: the library the mod loads)
       - name: Test and build for Windows
         shell: pwsh
         working-directory: rust
@@ -44,6 +49,10 @@ jobs:
           rustup toolchain install $rust --profile minimal && rustup default $rust
           # (the mod apart from the server: together, the mod would get the server's TLS library, under another license)
           cargo test --release && cargo build --release -p diablo3mp-mod -p diablo3mp-starter
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # the Infinity SDK's library, without ring: inside its own folder and alone (infinity-sdk/README.md)
+          cd ../infinity-sdk
+          cargo build --release --locked -p infinity --no-default-features --features system-tls --target-dir ../rust/target
           exit $LASTEXITCODE
       - uses: actions/download-artifact@v4
         with:
