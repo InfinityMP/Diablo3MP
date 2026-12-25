@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::{log, os};
 
-/// The game's app key. With infinity-dev, its id alone does; Infinity takes the one on the app's page.
+/// The game's app key: the only place it is written. With infinity-dev, its id alone does; a network with apps takes the
+/// one on the app's page (app_diablo3mp_...). release.yml refuses to release a build with the id alone.
 pub const APP_KEY: &str = "diablo3mp";
 
 const OK: c_int = 0;

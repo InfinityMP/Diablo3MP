@@ -57,6 +57,10 @@ jobs:
         run: |
           $version = (Get-Content VERSION -Raw).Trim()
           if ($env:TAG -and $env:TAG -ne "v$version") { throw "tag $env:TAG, VERSION $version" }
+          # (the Infinity SDK's app key: the game's id alone does only for infinity-dev)
+          if ($env:TAG -and (Select-String rust/mod/src/infinity.rs -Pattern '^pub const APP_KEY: &str = "app_' -Quiet) -ne $true) {
+              throw 'rust/mod/src/infinity.rs: APP_KEY is not an app key (app_diablo3mp_...): not for a release'
+          }
           Set-Content "$env:RUNNER_TEMP/ca.pem" $env:CA
           ./package.ps1 -Ca "$env:RUNNER_TEMP/ca.pem"
           Copy-Item infinity.json dist/

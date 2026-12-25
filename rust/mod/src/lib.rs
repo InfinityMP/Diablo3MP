@@ -107,7 +107,11 @@ fn load(api: *const host::Api) -> Result<(), String> {
     let library = var("D3MP_INFINITY").ok_or("no D3MP_INFINITY")?;
     let data = var("D3MP_DATA").ok_or("no D3MP_DATA")?;
     let gamertag = var("D3MP_NAME").unwrap_or_default();
-    infinity::open(library.as_ref(), data.as_ref(), &identity)?;
+    // (no SDK, such as on a system too old for its library: the game plays offline, as without the mod)
+    if let Err(why) = infinity::open(library.as_ref(), data.as_ref(), &identity) {
+        log!("playing offline: {why}");
+        return Ok(());
+    }
     let _ = CONFIG.set(Config { server, ca, endpoint, identity, gamertag });
     unsafe { host::install(api)? };
     log!("Diablo3MP {}: server {server}", env!("CARGO_PKG_VERSION"));
