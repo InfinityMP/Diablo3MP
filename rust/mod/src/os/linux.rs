@@ -126,3 +126,18 @@ pub fn poll(list: &[(Raw, i16)], ms: i32) -> Vec<i16> {
     }
     fds.iter().map(|f| f.revents & (IN | RDNORM | OUT | ERR | HUP | NVAL)).collect()
 }
+
+/// A library loaded while the game runs (infinity.rs); None when it is not there.
+pub fn library(path: &std::path::Path) -> Option<*mut c_void> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zero-ended path; the library stays loaded for as long as the game runs.
+    let lib = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    (!lib.is_null()).then_some(lib)
+}
+
+pub fn symbol(lib: *mut c_void, name: &std::ffi::CStr) -> Option<*mut c_void> {
+    // SAFETY: a library from `library`, and a zero-ended name.
+    let at = unsafe { libc::dlsym(lib, name.as_ptr()) };
+    (!at.is_null()).then_some(at)
+}

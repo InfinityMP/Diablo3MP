@@ -6,7 +6,9 @@
 //! the first time; players need its ca.pem. Scores and heroes are kept in its diablo3mp.db.
 //!
 //! Players are Infinity accounts, proven by the Identity Provider's tokens for https://<address or name>:8460. With a
-//! local address, only local players get in. With any other, the server listens on all its addresses.
+//! local address, only local players get in. With any other, the server listens on all its addresses. While it moves
+//! to another name, it can take the tokens for both:
+//!   D3MP_ALSO_AT   other names or addresses players reach it on, separated by commas (tokens for https://<it>:8460)
 //!
 //! A server open to the internet can be listed for players' launchers, by these in its environment:
 //!   D3MP_BEHOLDER  the Beholder's URL
@@ -90,6 +92,18 @@ fn address(host: &str) -> Result<Ipv4Addr, Error> {
         _ => None,
     });
     Ok(found.ok_or_else(|| format!("{host} has no usable IPv4 address"))?)
+}
+
+/// The addresses tokens are made for: this server's own, then those in D3MP_ALSO_AT ("a.example.net, b.example.net").
+fn endpoints(own: &str, also: &str) -> Vec<String> {
+    let mut all = vec![own.to_string()];
+    for host in also.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        let e = format!("https://{}:{AUTH_PORT}", host.to_ascii_lowercase());
+        if !all.contains(&e) {
+            all.push(e);
+        }
+    }
+    all
 }
 
 fn local(ip: IpAddr) -> bool {
@@ -325,7 +339,8 @@ async fn main() -> Result<(), Error> {
         Some(s) => Some((s.listen().await?, Arc::new(s))),
         None => None,
     };
-    let identity = Arc::new(Identity::new(&url, endpoint));
+    let also = std::env::var("D3MP_ALSO_AT").unwrap_or_default();
+    let identity = Arc::new(Identity::new(&url, endpoints(&endpoint, &also)));
     log!("Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow");
     let who = if only_local { "local players only" } else { "open to the internet" };
     log!("Diablo3MP server {} on {host} ({ip}): sign-in {AUTH_PORT}, lobby {LOBBY_PORT}, {who}", env!("CARGO_PKG_VERSION"));
@@ -377,5 +392,18 @@ async fn main() -> Result<(), Error> {
             }
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn its_addresses() {
+        let own = "https://diablo3mp.infinitymp.dev:8460";
+        assert_eq!(endpoints(own, ""), [own]);
+        assert_eq!(endpoints(own, " Play.Example.net , ,diablo3mp.infinitymp.dev"), [own, "https://play.example.net:8460"]);
     }
 }

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! friend:u: the player's friends, as the Diablo3MP server gives them (GET /friends). Asked again every few seconds;
-//! the game is told when something changed.
+//! friend:u: the player's Infinity friends, from the Infinity SDK (infinity.rs). Looked at every few seconds; the game
+//! is told when something changed. Online, for the game, is playing Diablo3MP where the player can follow: on a
+//! server, which each player's mod tells the SDK (identity.rs, infinity::playing_on).
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use crate::host::{self, Req, Resp};
-use crate::{account, config, log, sockets, tls};
+use crate::{identity, infinity, log, sockets};
 
 const EVERY: Duration = Duration::from_secs(5);
 const QUEUE_EMPTY: u32 = 121 | 15 << 9;
@@ -28,34 +27,20 @@ static FRIENDS: Mutex<Vec<Friend>> = Mutex::new(Vec::new());
 /// Goes up with every change of FRIENDS.
 static VERSION: AtomicU64 = AtomicU64::new(0);
 
-/// One friend per line: id in hex, 1 online or 0 not, name.
-fn parse(text: &str) -> Vec<Friend> {
-    text.lines()
-        .filter_map(|l| {
-            let mut f = l.splitn(3, ' ');
-            Some(Friend { id: u64::from_str_radix(f.next()?, 16).ok()?, online: f.next()? == "1", name: f.next()?.into() })
-        })
+/// The SDK's friends as the game knows them: by the same account id as the server's (identity::account_id). One whose
+/// account the SDK does not know yet is left out until it does.
+fn from_sdk(list: Vec<infinity::Friend>) -> Vec<Friend> {
+    list.into_iter()
+        .filter_map(|f| Some(Friend { id: identity::account_id(&f.uid)?, online: f.here, name: f.name }))
         .collect()
 }
 
 fn ask() -> Result<Vec<Friend>, String> {
-    let token = account::token(0).ok_or("not signed in")?;
-    let text = |e: &dyn std::fmt::Display| e.to_string();
-    let to = SocketAddr::V4(SocketAddrV4::new(config().server, sockets::REAL_AUTH));
-    // (more than once: see sockets.rs, FRESH)
-    let mut tries = [1, 1, 3].into_iter().map(|s| TcpStream::connect_timeout(&to, Duration::from_secs(s)));
-    let s = tries.find(|r| !matches!(r, Err(e) if e.kind() == ErrorKind::TimedOut)).ok_or("no answer")?.map_err(|e| text(&e))?;
-    s.set_read_timeout(Some(EVERY)).and_then(|()| s.set_write_timeout(Some(EVERY))).map_err(|e| text(&e))?;
-    let mut s = tls::connector()?.connect(tls::NAME, s).map_err(|e| text(&e))?;
-    write!(s, "GET /friends HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n", tls::NAME).map_err(|e| text(&e))?;
-    let mut answer = Vec::new();
-    s.take(256 << 10).read_to_end(&mut answer).map_err(|e| text(&e))?;
-    let answer = String::from_utf8_lossy(&answer);
-    let (head, body) = answer.split_once("\r\n\r\n").ok_or("no answer")?;
-    if head.split(' ').nth(1) != Some("200") {
-        return Err(head.lines().next().unwrap_or("").into());
+    let signed_in = infinity::account().is_some_and(|a| a.signed_in());
+    if !signed_in {
+        return Err("not signed in".into());
     }
-    Ok(parse(body))
+    infinity::friends().map(from_sdk).ok_or_else(|| "no Infinity SDK".into())
 }
 
 fn watch() {
@@ -193,11 +178,17 @@ mod tests {
 
     #[test]
     fn friend_records() {
-        let list = parse("00000000000000ff 1 Deckard Cain\n0000000000000100 0 Leah\nbroken\n");
+        let sdk = |uid: &str, name: &str, here| infinity::Friend { uid: uid.into(), name: name.into(), here };
+        let list = from_sdk(vec![
+            sdk("0000000000000ff00000000000000000", "Deckard Cain", true),
+            sdk("00000000000010000000000000000000", "Leah", false),
+            sdk("", "not known yet", true),
+        ]);
         assert_eq!(list.len(), 2);
+        assert_eq!((list[0].id, list[1].id), (0x0800_0000_0000_00f8, 0x0800_0000_0000_0100));
         let mut b = [9u8; FRIEND];
         put_friend(&mut b, &list[0]);
-        assert_eq!((b[0x10], &b[0x18..0x25], b[0x58], b[0x5c], b[0x128]), (255, &b"Deckard Cain\0"[..], 2, 1, 1));
+        assert_eq!((b[0x10], &b[0x18..0x25], b[0x58], b[0x5c], b[0x128]), (0xf8, &b"Deckard Cain\0"[..], 2, 1, 1));
         put_friend(&mut b, &Friend { id: 1, online: false, name: "é".repeat(40) });
         assert_eq!((b[0x38], b[0x58], b[0x5c]), (0, 0, 0));
     }

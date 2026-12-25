@@ -670,7 +670,7 @@ mod tests {
     fn begin(own_to: SocketAddrV4, fresh_to: SocketAddrV4) -> Sock {
         let none = String::new;
         let server = Ipv4Addr::new(203, 0, 113, 1);
-        crate::CONFIG.get_or_init(|| crate::Config { server, ca: none(), endpoint: none(), identity: none(), gamertag: none(), key: none() });
+        crate::CONFIG.get_or_init(|| crate::Config { server, ca: none(), endpoint: none(), identity: none(), gamertag: none() });
         let s = Sock::new(true, true).unwrap();
         s.set_option(6, 1, &1u32.to_le_bytes());
         let _ = os::connect(s.raw(), own_to);

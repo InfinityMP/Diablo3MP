@@ -10,10 +10,11 @@
 //! program if not given):
 //!   server    the Diablo3MP server, https://<host>:8460
 //!   identity  the Identity Provider the player's account is at
-//!   pin_name  the player's gamertag
-//!   pin       this device's key for it
+//!   pin_name  (optional) the player's gamertag, shown also offline
 //!   ca        (optional) the server's certificate authority; ca.pem next to the settings file if not given
-//! Without a server, a player or an answer from the server, the game starts without the mod, for playing offline.
+//! The player's account itself is the one the launcher signed in on this computer: the mod has it from the Infinity SDK
+//! (infinity.dll, on Linux libinfinity.so, next to the mod). Without a server or an answer from it, the game starts
+//! without the mod, for playing offline.
 //!
 //! No step opens a window: what a launcher shows comes from the lines printed here. play ends with exit code 75 when the
 //! game has to be set up (again) first, such as after an update.
@@ -92,7 +93,6 @@ impl Args {
 /// What the mod needs for playing online, or why it cannot be.
 fn online(file: &Path) -> Result<Vec<(&'static str, OsString)>, Box<dyn Error>> {
     let settings = Settings(std::fs::read_to_string(file).map_err(|e| format!("the settings file: {e}"))?);
-    let (name, key) = (settings.need("pin_name")?, settings.need("pin")?);
     let identity = settings.need("identity")?.trim_end_matches('/');
     let (endpoint, address) = server(settings.need("server")?)?;
     let ca = file.with_file_name(settings.get("ca").unwrap_or("ca.pem"));
@@ -108,8 +108,6 @@ fn online(file: &Path) -> Result<Vec<(&'static str, OsString)>, Box<dyn Error>> 
         ("D3MP_ENDPOINT", endpoint.into()),
         ("D3MP_CA", ca.into()),
         ("D3MP_IDENTITY", identity.into()),
-        ("D3MP_NAME", name.into()),
-        ("D3MP_KEY", key.into()),
         ("D3_MENU_ALL", "1".into()), // (the runtime hides the online menus)
     ])
 }
@@ -129,8 +127,11 @@ fn play(args: &Args) -> Result<i32, Box<dyn Error>> {
     let save = args.path("save").map_or(Ok(data.join("save")), absolute)?;
     std::fs::create_dir_all(&save)?;
     let online = online(&file).inspect_err(|e| println!("playing offline: {e}")).ok();
-    if online.is_some() && !module.exists() {
-        return Err(format!("{} is not next to this program.", os::MOD).into());
+    let sdk = program.with_file_name(os::INFINITY);
+    for needed in [&module, &sdk] {
+        if online.is_some() && !needed.exists() {
+            return Err(format!("{} is not next to this program.", needed.file_name().unwrap_or_default().to_string_lossy()).into());
+        }
     }
     let game = install.join("bin").join(os::GAME);
     let ours = os::takes_mods(&game);
@@ -158,7 +159,12 @@ fn play(args: &Args) -> Result<i32, Box<dyn Error>> {
         .stdout(log.try_clone()?)
         .stderr(log);
     if let Some(online) = online {
-        game.env("D3_MOD", &module).env("D3MP_LOG", save.join("diablo3mp.log")).envs(online);
+        game.env("D3_MOD", &module).env("D3MP_LOG", save.join("diablo3mp.log")).env("D3MP_INFINITY", &sdk);
+        game.env("D3MP_DATA", &save).envs(online);
+        // (the gamertag until the SDK says it: see the mod's identity.rs)
+        if let Some(name) = std::fs::read_to_string(&file).ok().and_then(|t| Settings(t).get("pin_name").map(str::to_string)) {
+            game.env("D3MP_NAME", name);
+        }
     }
     loop {
         let mut child = game.spawn()?;

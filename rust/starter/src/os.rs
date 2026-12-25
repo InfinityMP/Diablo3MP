@@ -33,6 +33,7 @@ mod windows {
     pub const GAME_CODE: &str = "lasgame.dll";
     pub const HACTOOL: &str = "hactool.exe";
     pub const MOD: &str = "diablo3mp_mod.dll";
+    pub const INFINITY: &str = "infinity.dll"; // (the Infinity SDK, beside the mod)
 
     /// "--name=value" in its two parts.
     pub fn split_option(a: &OsStr) -> (String, Option<OsString>) {
@@ -87,6 +88,7 @@ mod linux {
     pub const GAME_CODE: &str = "lasgame.so";
     pub const HACTOOL: &str = "hactool";
     pub const MOD: &str = "libdiablo3mp_mod.so";
+    pub const INFINITY: &str = "libinfinity.so"; // (the Infinity SDK, beside the mod)
 
     /// "--name=value" in its two parts.
     pub fn split_option(a: &OsStr) -> (String, Option<OsString>) {

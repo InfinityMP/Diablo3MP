@@ -7,7 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
 use crate::host::{self, Original, Req, Resp, Serve};
-use crate::{config, identity, log};
+use crate::{identity, log};
 
 /// The game picks its production servers by this issuer.
 const ISSUER: &str = "https://e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com";
@@ -41,7 +41,7 @@ pub fn service() -> Serve {
 
 /// The name in a profile: 32 bytes, the last one zero.
 fn nickname(player: u64) -> [u8; 32] {
-    let mut name = config().gamertag.clone();
+    let mut name = identity::gamertag();
     if player > 0 {
         name += &format!(" {}", player + 1);
     }
@@ -84,7 +84,7 @@ fn done(req: &Req, resp: &mut Resp) {
 }
 
 /// The account token the game signs in with. Its own signature is empty: what counts is the identity token inside, which
-/// the server checks. None when the player is not signed in to Infinity.
+/// the server checks: the Infinity SDK's pass for it (identity.rs). None when the player is not signed in to Infinity.
 pub fn token(player: u64) -> Option<String> {
     let a = identity::account()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The player's Infinity account. The settings file has the gamertag and this device's key, as the launcher writes
-//! them; the Identity Provider gives a token for the Diablo3MP server in return, good for minutes.
+//! The player's Infinity account, from the Infinity SDK (infinity.rs): the gamertag, the account id, and the pass for
+//! the Diablo3MP server (an identity token made for its address, good for minutes), which the server checks.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::{config, log};
+use crate::{config, infinity, log};
 
 #[derive(Debug)]
 pub struct Account {
@@ -20,11 +20,13 @@ pub struct Account {
     pub token: String,
 }
 
-const FRESH: Duration = Duration::from_secs(5 * 60);
+/// How long the game may wait for a pass when there is none yet.
+const WAIT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(10);
 
-/// The last sign-in, whether it worked, and when.
-static LAST: Mutex<Option<(Instant, Result<Arc<Account>, String>)>> = Mutex::new(None);
+/// The last failure, and when: not asked again for a while.
+static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+static SIGNED_IN: Mutex<bool> = Mutex::new(false);
 
 /// 60 bits of Infinity's account id (32 hex digits) with the top bit set and room for the local players 2 to 4 next to
 /// it. The server makes the same number.
@@ -33,64 +35,48 @@ pub fn account_id(uid: &str) -> Option<u64> {
     Some((u64::from_str_radix(first, 16).ok()? >> 4 | 1 << 59) & !7)
 }
 
-fn post(http: &ureq::Agent, path: &str, bearer: Option<&str>, body: Value) -> Result<Value, String> {
-    let mut r = http.post(&format!("{}/identity/v1/{path}", config().identity));
-    if let Some(t) = bearer {
-        r = r.set("Authorization", &format!("Bearer {t}"));
-    }
-    // (nothing was sent when connecting failed, so it can be tried again: see sockets.rs, FRESH)
-    let mut tries = (0..6).map(|_| r.clone().send_json(body.clone()));
-    let failed = |r: &Result<_, ureq::Error>| matches!(r, Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed);
-    match tries.find(|r| !failed(r)).ok_or_else(|| format!("{path}: no connection"))? {
-        Ok(a) => a.into_json().map_err(|e| e.to_string()),
-        // (the provider's own word for it, such as PIN_WRONG or BANNED)
-        Err(ureq::Error::Status(status, a)) => {
-            let a: Value = a.into_json().unwrap_or_default();
-            let code = a["error"]["code"].as_str().unwrap_or("");
-            let why: String = a["error"]["message"].as_str().unwrap_or("").chars().take(200).collect();
-            Err(format!("{path}: {status} {code} {why}"))
-        }
-        Err(ureq::Error::Transport(t)) => Err(format!("{path}: {}", t.kind())),
-    }
-}
-
+/// The account in a pass, as the server reads it.
 fn read(token: &str) -> Option<Account> {
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?).ok()?;
     Some(Account { id: account_id(claims["uid"].as_str()?)?, gamertag: claims["name"].as_str()?.into(), token: token.into() })
 }
 
 fn sign_in() -> Result<Account, String> {
-    let c = config();
-    if c.gamertag.is_empty() || c.key.is_empty() {
-        return Err("nobody is signed in to Infinity".into());
+    let me = infinity::account().ok_or("no Infinity SDK")?;
+    if !me.signed_in() {
+        return Err("nobody is signed in to Infinity on this computer".into());
     }
-    let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
-    let http = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout_connect(Duration::from_millis(1500)).timeout(Duration::from_secs(10)).build();
-    let presence = post(&http, "presence", None, json!({"name": c.gamertag, "pin": c.key}))?;
-    let presence = presence["token"].as_str().ok_or("presence: no token")?;
-    let answer = post(&http, "tokens", Some(presence), json!({"aud": c.endpoint}));
-    // (this sign-in was only for the token: the launcher has its own, which says the player is online)
-    let _ = http.delete(&format!("{}/identity/v1/presence", c.identity)).set("Authorization", &format!("Bearer {presence}")).call();
-    read(answer?["token"].as_str().unwrap_or("")).ok_or_else(|| "tokens: not an identity token".into())
+    let pass = infinity::server_pass(&config().endpoint, WAIT)?;
+    read(&pass).ok_or_else(|| "the pass is not an identity token".into())
 }
 
-/// The signed-in account. Blocks for the first sign-in, and now and then for a fresh token.
+/// The signed-in account, with a pass that is good now. Blocks while there is none yet (the SDK renews it by itself).
 pub fn account() -> Option<Arc<Account>> {
-    let mut last = LAST.lock().unwrap();
-    let old = match &*last {
-        Some((at, Ok(a))) if at.elapsed() < FRESH => return Some(a.clone()),
-        Some((at, Err(_))) if at.elapsed() < RETRY => return None,
-        Some((_, Ok(a))) => Some(a.clone()),
-        _ => None,
-    };
-    let now = sign_in().map(Arc::new);
-    match &now {
-        Ok(a) if old.is_none() => log!("identity: signed in as {}", a.gamertag),
-        Ok(_) => {}
-        Err(e) => log!("identity: {e}"),
+    if FAILED.lock().unwrap().is_some_and(|at| at.elapsed() < RETRY) {
+        return None;
     }
-    *last = Some((Instant::now(), now.clone()));
-    now.ok()
+    match sign_in() {
+        Ok(a) => {
+            let mut was = SIGNED_IN.lock().unwrap();
+            if !*was {
+                log!("identity: signed in as {}", a.gamertag);
+                infinity::playing_on(&config().endpoint);
+                *was = true;
+            }
+            *FAILED.lock().unwrap() = None;
+            Some(Arc::new(a))
+        }
+        Err(e) => {
+            log!("identity: {e}");
+            *FAILED.lock().unwrap() = Some(Instant::now());
+            None
+        }
+    }
+}
+
+/// The gamertag for the game's profile: the SDK's, at once when the launcher signed the player in.
+pub fn gamertag() -> String {
+    infinity::account().map(|a| a.name).filter(|n| !n.is_empty()).unwrap_or_else(|| config().gamertag.clone())
 }
 
 #[cfg(test)]
@@ -106,7 +92,7 @@ mod tests {
 
     #[test]
     fn reads_its_token() {
-        let claims = r#"{"v":1,"sub":"ana","uid":"0123456789abcdef0123456789abcdef","name":"Ana"}"#;
+        let claims = r#"{"v":1,"sub":"ana","uid":"0123456789abcdef0123456789abcdef","name":"Ana","game":"diablo3mp"}"#;
         let a = read(&format!("nplnid1.{}.sig", URL_SAFE_NO_PAD.encode(claims))).unwrap();
         assert_eq!((a.gamertag.as_str(), a.id), ("Ana", 0x0812_3456_789a_bcd8));
         assert!(read("x").is_none());

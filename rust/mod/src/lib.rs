@@ -5,8 +5,9 @@
 //!   D3MP_CA      the file with the certificate authority to trust
 //!   D3MP_ENDPOINT  the server's own URL, which identity tokens are made for
 //!   D3MP_IDENTITY  the Identity Provider's URL
-//!   D3MP_NAME    the player's gamertag
-//!   D3MP_KEY     this device's key for it (taken out of the environment)
+//!   D3MP_INFINITY  the Infinity SDK's library (infinity.dll, libinfinity.so): the player's account, friends and passes
+//!   D3MP_DATA    a folder the SDK may keep its small key in
+//!   D3MP_NAME    (optional) the player's gamertag, until the SDK says it
 //!   D3MP_LOG     the log file
 //!   D3MP_TRACE   (optional) also log the network calls
 //!   D3MP_RELAY   (optional) for testing: always (every other player through the server) or blocked (no direct
@@ -20,6 +21,7 @@ mod account;
 mod friends;
 mod host;
 mod identity;
+mod infinity;
 mod names;
 mod network;
 mod os;
@@ -38,8 +40,8 @@ pub struct Config {
     pub ca: String,
     pub endpoint: String,
     pub identity: String,
+    /// Until the Infinity SDK says it ("" if nobody said one).
     pub gamertag: String,
-    pub key: String,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -95,8 +97,6 @@ fn find(name: &[u8]) -> Option<*mut host::Service> {
 fn load(api: *const host::Api) -> Result<(), String> {
     let var = |n| std::env::var(n).ok().filter(|v| !v.is_empty());
     let Some(server) = var("D3MP_SERVER") else { return Ok(()) };
-    // (a copy that the game itself started, for "Restart": the key is gone, so it plays offline)
-    let Some(key) = var("D3MP_KEY") else { return Ok(()) };
     if let Some(f) = var("D3MP_LOG").and_then(|p| File::create(p).ok()) {
         let _ = LOG.set((Mutex::new(f), Instant::now()));
     }
@@ -104,9 +104,11 @@ fn load(api: *const host::Api) -> Result<(), String> {
     let ca = var("D3MP_CA").ok_or("no D3MP_CA")?;
     let endpoint = var("D3MP_ENDPOINT").ok_or("no D3MP_ENDPOINT")?;
     let identity = var("D3MP_IDENTITY").ok_or("no D3MP_IDENTITY")?;
-    let gamertag = var("D3MP_NAME").ok_or("no D3MP_NAME")?;
-    std::env::remove_var("D3MP_KEY");
-    let _ = CONFIG.set(Config { server, ca, endpoint, identity, gamertag, key });
+    let library = var("D3MP_INFINITY").ok_or("no D3MP_INFINITY")?;
+    let data = var("D3MP_DATA").ok_or("no D3MP_DATA")?;
+    let gamertag = var("D3MP_NAME").unwrap_or_default();
+    infinity::open(library.as_ref(), data.as_ref(), &identity)?;
+    let _ = CONFIG.set(Config { server, ca, endpoint, identity, gamertag });
     unsafe { host::install(api)? };
     log!("Diablo3MP {}: server {server}", env!("CARGO_PKG_VERSION"));
     Ok(())

@@ -23,17 +23,18 @@ type Friends = Vec<(u64, String)>;
 
 pub struct Identity {
     url: String,
-    /// This server's address in the tokens meant for it.
-    endpoint: String,
+    /// This server's addresses in the tokens meant for it: its own first, then others it also takes (the one it is
+    /// moving from or to).
+    endpoints: Vec<String>,
     http: ureq::Agent,
     keys: Mutex<(Verifier, Option<Instant>)>,
     friends: Mutex<HashMap<u64, (Instant, Arc<Friends>)>>,
-    /// Each account's last token, for the question whether it still plays.
-    tokens: Mutex<HashMap<u64, String>>,
+    /// Each account's last token and the address it was made for, for the question whether it still plays.
+    tokens: Mutex<HashMap<u64, (String, String)>>,
 }
 
 impl Identity {
-    pub fn new(url: &str, endpoint: String) -> Self {
+    pub fn new(url: &str, endpoints: Vec<String>) -> Self {
         let url = url.trim_end_matches('/').to_string();
         Identity {
             http: ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build(),
@@ -41,7 +42,7 @@ impl Identity {
             friends: Mutex::default(),
             tokens: Mutex::default(),
             url,
-            endpoint,
+            endpoints,
         }
     }
 
@@ -67,8 +68,12 @@ impl Identity {
 
     fn check(&self, token: &str) -> Result<Claims, TokenError> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let claims = self.keys.lock().unwrap().0.verify(token, None, now)?;
+        if !self.endpoints.contains(&claims.aud) {
+            return Err(TokenError::WrongAudience);
+        }
         // (a token that names no game, as the launcher's before games were named, is good here too)
-        self.keys.lock().unwrap().0.verify(token, Some(&self.endpoint), now)?.for_game(&[GAME])
+        claims.for_game(&[GAME])
     }
 
     /// The player a token proves. Blocks when its key is a new one.
@@ -88,8 +93,9 @@ impl Identity {
                 claims = self.check(&who.identity);
             }
         }
-        let p = player(&claims.map_err(|e| e.to_string())?, who.guest)?;
-        self.tokens.lock().unwrap().insert(p.id & !7, who.identity.clone());
+        let claims = claims.map_err(|e| e.to_string())?;
+        let p = player(&claims, who.guest)?;
+        self.tokens.lock().unwrap().insert(p.id & !7, (who.identity.clone(), claims.aud));
         Ok(p)
     }
 
@@ -114,20 +120,24 @@ impl Identity {
 
     fn gone(&self, lobby: &Lobby) -> Result<Vec<(u64, String)>, String> {
         let here = lobby.accounts();
-        let tokens: Vec<(u64, String)> = {
+        let tokens: Vec<(u64, String, String)> = {
             let mut t = self.tokens.lock().unwrap();
             // (one who signed in a moment ago may not be in the lobby yet, and is added again by the next token)
             t.retain(|id, _| here.contains(id));
-            t.iter().map(|(id, t)| (*id, t.clone())).collect()
+            t.iter().map(|(id, (t, aud))| (*id, t.clone(), aud.clone())).collect()
         };
         let mut gone = Vec::new();
-        for some in tokens.chunks(MAX_CHECK) {
-            let list: Vec<&String> = some.iter().map(|(_, t)| t).collect();
-            let answer = self.http.post(&format!("{}/identity/v1/seats/check", self.url)).send_json(json!({"aud": self.endpoint, "tokens": list}));
-            let answer: Value = answer.map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
-            for g in answer["gone"].as_array().into_iter().flatten() {
-                if let Some((id, _)) = g["index"].as_u64().and_then(|i| some.get(i as usize)) {
-                    gone.push((*id, g["reason"].as_str().unwrap_or("").to_string()));
+        // (each address's tokens on their own: the provider checks them against the one they were made for)
+        for aud in &self.endpoints {
+            let these: Vec<&(u64, String, String)> = tokens.iter().filter(|(_, _, a)| a == aud).collect();
+            for some in these.chunks(MAX_CHECK) {
+                let list: Vec<&String> = some.iter().map(|(_, t, _)| t).collect();
+                let answer = self.http.post(&format!("{}/identity/v1/seats/check", self.url)).send_json(json!({"aud": aud, "tokens": list}));
+                let answer: Value = answer.map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
+                for g in answer["gone"].as_array().into_iter().flatten() {
+                    if let Some((id, ..)) = g["index"].as_u64().and_then(|i| some.get(i as usize)) {
+                        gone.push((*id, g["reason"].as_str().unwrap_or("").to_string()));
+                    }
                 }
             }
         }
@@ -188,7 +198,7 @@ mod tests {
     fn only_a_proven_gamertag() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let i = issuer("A");
-        let server = Identity::new(URL, HERE.into());
+        let server = Identity::new(URL, vec![HERE.into()]);
         server.keys.lock().unwrap().0 = i.verifier();
         let who = |identity: String, guest| Carried { identity, guest };
         let good = i.sign("ana", UID, "Ana", HERE, now);
@@ -212,7 +222,7 @@ mod tests {
     fn only_this_games_tokens() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let i = issuer("A");
-        let server = Identity::new(URL, HERE.into());
+        let server = Identity::new(URL, vec![HERE.into()]);
         server.keys.lock().unwrap().0 = i.verifier();
         let who = Subject { sub: "ana", uid: UID, name: "Ana", aud: HERE, game: None, app: None };
         let try_with = |s: Subject| server.player(&Carried { identity: i.issue(URL, &s, now), guest: 0 });
@@ -223,6 +233,21 @@ mod tests {
             let e = try_with(Subject { game: Some(other), ..who }).unwrap_err();
             assert_eq!(e, TokenError::WrongGame.to_string(), "{other}");
         }
+    }
+
+    /// While the server moves to another name, tokens for either open it; each is checked later for the one it names.
+    #[test]
+    fn two_addresses_at_once() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let (i, new) = (issuer("A"), "https://play.example.net:8460");
+        let server = Identity::new(URL, vec![HERE.into(), new.into()]);
+        server.keys.lock().unwrap().0 = i.verifier();
+        for (aud, uid) in [(HERE, UID), (new, "fedcba9876543210fedcba9876543210")] {
+            let p = server.player(&Carried { identity: i.sign("x", uid, "X", aud, now), guest: 0 }).unwrap();
+            assert_eq!(server.tokens.lock().unwrap()[&p.id].1, aud);
+        }
+        let other = i.sign("x", UID, "X", "https://other.example.net:8460", now);
+        assert_eq!(server.player(&Carried { identity: other, guest: 0 }).unwrap_err(), TokenError::WrongAudience.to_string());
     }
 
     #[test]
