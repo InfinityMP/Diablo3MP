@@ -2,6 +2,7 @@
 # makes a DRAFT release with
 #   Diablo3MP-<version>.zip   what Infinity Launcher installs: the programs for both systems, in one zip
 #   nx-patch.zip              what the Infinity app for the Switch installs (nx/README.md)
+#   infinity.json             what the mod is, for Infinity Launcher (its docs/infinity-manifest.md)
 #   SHA256SUMS
 # A person publishes the draft.
 #
@@ -58,10 +59,13 @@ jobs:
           if ($env:TAG -and $env:TAG -ne "v$version") { throw "tag $env:TAG, VERSION $version" }
           Set-Content "$env:RUNNER_TEMP/ca.pem" $env:CA
           ./package.ps1 -Ca "$env:RUNNER_TEMP/ca.pem"
+          Copy-Item infinity.json dist/
       - uses: actions/upload-artifact@v4
         with:
           name: package
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/infinity.json
           if-no-files-found: error
           compression-level: 0
 
@@ -118,6 +122,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cd dist
-          sha256sum *.zip > SHA256SUMS
+          sha256sum *.zip infinity.json > SHA256SUMS
           gh release create "$TAG" --draft --verify-tag --title "Diablo3MP ${TAG#v}" \
             --notes "Diablo3MP ${TAG#v} for Windows and Linux: install and start it from Infinity Launcher, which signs you in with your Infinity account. For the Nintendo Switch: nx-patch.zip, which the Infinity app on the console installs." *

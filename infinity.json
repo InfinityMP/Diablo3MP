@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "game": "diablo3",
+  "mod": {
+    "id": "diablo3mp",
+    "name": "Diablo3MP",
+    "mods_dir": "{install}/mods",
+    "launch_args": ["play", "--install", "{install}"],
+    "online": {
+      "settings": "{install}/mods/diablo3mp/settings.ini",
+      "secret_key": ""
+    }
+  }
+}
