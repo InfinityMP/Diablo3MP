@@ -1,8 +1,7 @@
 # Diablo3MP
 
 Online play for Diablo III Recomp (the PC build of the Switch version, game 2.7.7) on Windows and Linux: a mod that gives the game a working
-network, and the server it signs in to. Part of [InfinityMP](https://github.com/InfinityMP) · Discord:
-https://discord.gg/ZQqmRuD4MJ
+network, and the server it signs in to. Discord: https://discord.gg/ZQqmRuD4MJ
 
 > **In development.** Signing in with an Infinity account, friends, invites, the season files, and hosting and joining
 > public games work between two copies on one computer. Two computers, and players meeting across the internet, are not
@@ -101,7 +100,7 @@ them from your own game files, one per line (id, points, title, description, sep
 
 ## Play
 
-[InfinityMP's build of Diablo III Recomp](https://github.com/InfinityMP/Diablo3Recomp) must be unpacked in a folder: it
+[Diablo3MP's build of Diablo III Recomp](https://github.com/InfinityMP/Diablo3Recomp) must be unpacked in a folder: it
 loads the mod (`D3_MOD`, `source/runtime/mod_api.h` there), which the original build does not. Keep the mod's files
 together: `diablo3mp.exe` and `diablo3mp_mod.dll` are for Windows, `diablo3mp` and `libdiablo3mp_mod.so` for Linux. Once,
 to unpack your own game files and build the game (about 20 minutes, 21 GB):

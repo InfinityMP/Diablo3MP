@@ -135,7 +135,7 @@ fn play(args: &Args) -> Result<i32, Box<dyn Error>> {
     let game = install.join("bin").join(os::GAME);
     let ours = os::takes_mods(&game);
     if online.is_some() && !ours {
-        return Err("This Diablo III Recomp cannot load mods: install InfinityMP's.".into());
+        return Err("This Diablo III Recomp cannot load mods: install Diablo3MP's build of it.".into());
     }
     // (exit code 3: something is left for its setup, such as code that an update of the game changed)
     if ours && os::helper(&game).arg("--d3-check").current_dir(&data).env("LARECOMP_DATA_ROOT", &data).env("D3_SETUP_OUT", "0")

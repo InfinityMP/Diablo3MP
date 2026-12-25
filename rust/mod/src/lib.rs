@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Diablo3MP, a mod for InfinityMP's Diablo III Recomp (its runtime/mod_api.h), which loads it. It stands in for the Switch's network services, so the
+//! Diablo3MP, a mod for Diablo3MP's build of Diablo III Recomp (its runtime/mod_api.h), which loads it. It stands in for the Switch's network services, so the
 //! game's own online code reaches a Diablo3MP server. Set by the starter, for one run:
 //!   D3MP_SERVER  the server's IPv4 address
 //!   D3MP_CA      the file with the certificate authority to trust
