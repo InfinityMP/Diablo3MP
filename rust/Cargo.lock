@@ -229,8 +229,11 @@ name = "diablo3mp-mod"
 version = "0.5.2"
 dependencies = [
  "base64",
+ "graviola",
  "libc",
  "native-tls",
+ "rustls",
+ "rustls-graviola",
  "serde_json",
  "windows-sys 0.59.0",
 ]
@@ -413,6 +416,16 @@ dependencies = [
  "libc",
  "r-efi",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6544c0fd153728df3d9b4e9ff0137db211bd2922dc42fa818b86b19960ef12f"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -909,6 +922,16 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79daba81c4eb8e5ff0cd7288a6b04ea571a5a8ecbc04e2f5d3361955b0293893"
+dependencies = [
+ "graviola",
+ "rustls",
 ]
 
 [[package]]

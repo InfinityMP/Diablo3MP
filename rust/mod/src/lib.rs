@@ -19,6 +19,8 @@ compile_error!("Diablo3MP runs in the Windows and Linux x86-64 builds of Diablo 
 
 mod account;
 mod friends;
+#[cfg(target_os = "linux")]
+mod graviola;
 mod host;
 mod identity;
 mod infinity;

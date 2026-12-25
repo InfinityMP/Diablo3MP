@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! ssl: the game's encrypted connections, on Windows' own TLS. Only the server's certificate authority (D3MP_CA) is
-//! trusted, and the certificate must carry the server's name; what the game itself would trust is not used.
+//! ssl: the game's encrypted connections, on Windows' own TLS (SChannel) or, on Linux, rustls with graviola (graviola.rs).
+//! Only the server's certificate authority (D3MP_CA) is trusted, and the certificate must carry the server's name; what
+//! the game itself would trust is not used.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use native_tls::{Certificate, Protocol, TlsConnector, TlsStream};
 
 use crate::host::{self, Req, Resp};
 use crate::sockets::{self, Sock};
@@ -25,20 +25,45 @@ const TIMEOUT: u32 = result(205);
 const NOT_TRUSTED: u32 = result(301);
 const FAILED: u32 = result(999);
 
-/// Trusts the server's certificate authority, and no other.
-pub fn connector() -> Result<TlsConnector, String> {
+/// An encrypted connection, whichever TLS made it.
+trait Channel: Read + Write + Send {}
+impl<T: Read + Write + Send> Channel for T {}
+
+/// What trusts the server's certificate authority, and no other.
+#[cfg(windows)]
+type Connector = native_tls::TlsConnector;
+#[cfg(target_os = "linux")]
+type Connector = Arc<rustls::ClientConfig>;
+
+#[cfg(windows)]
+fn trusting(pem: &[u8]) -> Result<Connector, String> {
+    let ca = native_tls::Certificate::from_pem(pem).map_err(|e| e.to_string())?;
+    native_tls::TlsConnector::builder()
+        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+        .disable_built_in_roots(true)
+        .add_root_certificate(ca)
+        .build()
+        .map_err(|e| e.to_string())
+}
+#[cfg(target_os = "linux")]
+fn trusting(pem: &[u8]) -> Result<Connector, String> {
+    crate::graviola::config(pem)
+}
+
+pub fn connector() -> Result<Connector, String> {
     std::fs::read(&config().ca)
         .map_err(|e| e.to_string())
-        .and_then(|pem| Certificate::from_pem(&pem).map_err(|e| e.to_string()))
-        .and_then(|ca| {
-            TlsConnector::builder()
-                .min_protocol_version(Some(Protocol::Tlsv12))
-                .disable_built_in_roots(true)
-                .add_root_certificate(ca)
-                .build()
-                .map_err(|e| e.to_string())
-        })
+        .and_then(|pem| trusting(&pem))
         .map_err(|e| format!("the certificate authority cannot be used: {e}"))
+}
+
+#[cfg(windows)]
+fn handshake(connector: Connector, wire: Wire) -> Result<Box<dyn Channel>, String> {
+    Ok(Box::new(connector.connect(NAME, wire).map_err(|e| e.to_string())?))
+}
+#[cfg(target_os = "linux")]
+fn handshake(connector: Connector, wire: Wire) -> Result<Box<dyn Channel>, String> {
+    Ok(Box::new(crate::graviola::connect(connector, NAME, wire).map_err(|e| e.to_string())?))
 }
 
 /// The game's socket. It waits only when it is told to.
@@ -81,7 +106,7 @@ impl Write for Wire {
 struct Connection {
     fd: Option<u32>,
     sock: Option<Arc<Sock>>,
-    stream: Option<TlsStream<Wire>>,
+    stream: Option<Box<dyn Channel>>,
     waits: Arc<AtomicBool>,
     nonblocking: bool,
     keeps_socket: bool,
@@ -99,7 +124,7 @@ impl Connection {
             NOT_TRUSTED
         })?;
         self.waits.store(true, Relaxed);
-        match connector.connect(NAME, Wire { sock, waits: self.waits.clone() }) {
+        match handshake(connector, Wire { sock, waits: self.waits.clone() }) {
             Ok(s) => {
                 log!("tls: connected, the server's certificate is trusted");
                 self.stream = Some(s);

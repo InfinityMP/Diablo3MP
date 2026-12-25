@@ -11,6 +11,10 @@ Diablo3MP, Copyright (C) 2026 anarqz and contributors.
   with additional terms).
 - `rust/mod/` and `rust/starter/`: GNU GPL-2.0-or-later (`rust/mod/LICENSE`). They are loaded into Diablo III Recomp
   (GPL-2.0) and contain no code of the two above.
+- `rust/mod/src/graviola.rs`, the mod's TLS on Linux, is from Beholder's `crates/client/src/https/linux.rs`,
+  https://github.com/InfinityMP/beholder, commit 4345d56, changed in 2026: MIT, Copyright (c) 2026 Alexandre, with the
+  permission notice of Beholder's `LICENSE-MIT`, as in `infinity-sdk/LICENSE`. It uses graviola (ISC or MIT-0),
+  https://github.com/ctz/graviola (`tools/licences/graviola-LICENSE`).
 - `rust/starter/src/achievements.rs` reads the game's archives as Diablo III Recomp's
   `source/tools/textures/d3_cpk_read.py` does (GPL-2.0), https://github.com/anarqz/Diablo3Recomp: a Rust port.
 - `nx/`: the patch for the Switch, GNU GPL-3.0-or-later (`nx/LICENSE`). It is built with `infinity-sdk/`, the Infinity SDK
